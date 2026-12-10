@@ -171,29 +171,36 @@ struct AudioDeviceChecks {
         activityCore.emit(activeID, .incoming)
         activity.sampleNow()
         precondition(activity.snapshot.callID == activeID && activity.snapshot.state == .incoming && activity.isSampling && activityCore.audioReads == 0)
+        precondition(activity.samplingInterval == 1)
         activityCore.emit(activeID, .active)
         activity.sampleNow()
         precondition(activity.snapshot.state == .active && activity.snapshot.level > 0 && activity.snapshot.waveform.last! > 0 && activityCore.audioReads == 1)
+        precondition(activity.samplingInterval == MacSpeechEnvelope.sampleInterval)
         activityManager.toggleMute()
         precondition(activityManager.callAudioLevels().microphone == nil)
         activity.sampleNow()
         precondition(activity.snapshot.state == .muted && activity.snapshot.level > 0) // Peer remains audible.
+        precondition(activity.samplingInterval == MacSpeechEnvelope.sampleInterval)
         activityCore.emit(activeID, .held)
         let readsBeforeHold = activityCore.audioReads
         activity.sampleNow()
         precondition(activity.snapshot.state == .held && activity.snapshot.level == 0
             && activity.snapshot.waveform.allSatisfy { $0 == 0 } && activityCore.audioReads == readsBeforeHold)
+        precondition(activity.samplingInterval == 1)
         activityCore.emit(activeID, .active)
         activityCore.emit(activeID, .remoteHeld)
         activity.sampleNow()
         precondition(activity.snapshot.state == .held && activity.snapshot.level == 0)
+        precondition(activity.samplingInterval == 1)
         activityCore.emit(activeID, .active)
         activityCore.power = .nan; activityCore.playback = .infinity
         activity.sampleNow()
         precondition(activity.snapshot.level == 0)
+        precondition(activity.samplingInterval == MacSpeechEnvelope.sampleInterval)
         activityCore.emit(activeID, .ended)
         activity.sampleNow()
         precondition(!activity.snapshot.hasCall && activity.snapshot.callID == nil && !activity.isSampling && activity.snapshot.elapsed.isEmpty)
+        precondition(activity.samplingInterval == nil)
         let nextID = UUID()
         activityCore.power = -120; activityCore.playback = -120
         activityCore.emit(nextID, .incoming); activityCore.emit(nextID, .active)
@@ -203,6 +210,28 @@ struct AudioDeviceChecks {
         activity.sampleNow() // Queued callbacks after stopping must not restart the timer.
         precondition(!activity.isSampling && !activity.snapshot.hasCall)
         print("PASS: app-owned call activity, both audio directions, mute, local/remote hold, end, restart and invalid levels")
+        print("PASS: waveform sampling runs at 25 Hz only during media; incoming/held calls use 1 Hz and ending the call stops its timer")
+
+        let burstCore = MeterCore()
+        let burstManager = CallManager(core: burstCore, audio: MeterAudio(), diagnostics: Diagnostics())
+        let burstActivity = MacCallActivity(manager: burstManager)
+        let burstID = UUID()
+        burstCore.emit(burstID, .incoming)
+        for _ in 0..<100 { burstCore.emit(burstID, .active) }
+        burstCore.emit(burstID, .held)
+        precondition(burstActivity.stateSampleCount == 0)
+        for _ in 0..<100 where burstActivity.stateSampleCount == 0 { await Task.yield() }
+        precondition(burstActivity.stateSampleCount == 1 && burstActivity.snapshot.state == .held)
+        precondition(burstActivity.samplingInterval == 1 && burstCore.audioReads == 0)
+        burstCore.emit(burstID, .active)
+        for _ in 0..<100 where burstActivity.stateSampleCount == 1 { await Task.yield() }
+        precondition(burstActivity.stateSampleCount == 2 && burstActivity.snapshot.state == .active)
+        precondition(burstActivity.samplingInterval == MacSpeechEnvelope.sampleInterval)
+        burstCore.emit(burstID, .ended)
+        burstActivity.stop() // Stop must also invalidate a queued state read.
+        for _ in 0..<10 { await Task.yield() }
+        precondition(burstActivity.stateSampleCount == 2 && !burstActivity.isSampling && !burstActivity.snapshot.hasCall)
+        print("PASS: a burst of manager notifications yields one final state sample; later events remain responsive and shutdown cancels queued work")
         let start = Date(timeIntervalSince1970: 1_000)
         precondition(MacCallActivity.duration(since: start, now: start.addingTimeInterval(65)) == "1:05")
         precondition(MacCallActivity.duration(since: start, now: start.addingTimeInterval(3601)) == "1:00:01")

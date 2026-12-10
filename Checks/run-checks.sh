@@ -70,3 +70,4 @@ swiftc -parse-as-library -module-cache-path "$CHECK_BUILD_DIR/module-cache" \
   -o "$CHECK_BUILD_DIR/FavoriteGroupChecks"
 "$CHECK_BUILD_DIR/FavoriteGroupChecks"
 python3 Checks/favorite-sync-checks.py
+python3 Checks/account-deletion-checks.py

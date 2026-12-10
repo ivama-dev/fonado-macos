@@ -9,11 +9,85 @@ enum LDAPAddressBookError: LocalizedError {
 struct LDAPContact: Decodable, Identifiable, Equatable {
     let id, name, email, company: String
     let phones: [Phone]
+    let thumbnail: String?
+    let firstName, lastName, position, street, street2, city, postalCode, countryCode, website: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, email, company, phones, thumbnail, street, street2, city, website
+        case firstName = "first_name", lastName = "last_name", position = "function"
+        case postalCode = "zip", countryCode = "country_code"
+    }
+
     struct Phone: Decodable, Equatable, Hashable {
         let label, value: String
+
+        var displayLabel: String {
+            switch label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "phone", "telephonenumber": return "Festnetz"
+            case "mobile", "mobilephone": return "Handy"
+            case "homephone": return "Privat"
+            case "fax", "facsimiletelephonenumber": return "Fax"
+            default: return "Telefon"
+            }
+        }
     }
+
+    var displayName: String {
+        name.isEmpty ? [firstName, lastName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") : name
+    }
+
+    var cardName: String {
+        let personName = [firstName, lastName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if !personName.isEmpty { return personName }
+
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let organization = company.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty { return organization.isEmpty ? "Kontakt" : organization }
+
+        if !organization.isEmpty,
+           let prefix = title.range(of: organization + ",", options: [.anchored, .caseInsensitive]) {
+            let remainder = title[prefix.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !remainder.isEmpty { return remainder }
+        }
+        return title
+    }
+
+    var cardCompany: String? {
+        let organization = company.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !organization.isEmpty && organization.caseInsensitiveCompare(cardName) != .orderedSame ? organization : nil
+    }
+
+    var addressLines: [String] {
+        let locality = [postalCode, city].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        return [street, street2, locality, countryCode].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    var emailURL: URL? {
+        let recipient = email.trimmingCharacters(in: .whitespaces)
+        let atom = #"[\p{L}\p{M}\p{N}!#$%&'*+/=?^_\x60{|}~-]+"#
+        let domainLabel = #"[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]{0,61}[\p{L}\p{M}\p{N}])?"#
+        let mailbox = "\\A\(atom)(?:\\.\(atom))*@\(domainLabel)(?:\\.\(domainLabel))*\\z"
+        // Keep separators and mail headers out of the URI, including in imported addresses.
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~@")
+        guard recipient.utf8.count <= 254,
+              recipient.range(of: mailbox, options: .regularExpression) != nil,
+              let encoded = recipient.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: "mailto:\(encoded)")
+    }
+
+    var websiteURL: URL? {
+        guard let website, let components = URLComponents(string: website),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else { return nil }
+        return components.url
+    }
+
     func callContact(_ phone: Phone) -> Contact {
-        Contact(id: "ldap:\(id):\(phone.value)", name: name.isEmpty ? phone.value : name,
+        Contact(id: "ldap:\(id):\(phone.value)", name: displayName.isEmpty ? phone.value : displayName,
                 role: company.isEmpty ? "Adressbuch" : company, number: phone.value)
     }
 }

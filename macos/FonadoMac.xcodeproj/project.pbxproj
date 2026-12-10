@@ -279,7 +279,7 @@
 				<key>COMBINE_HIDPI_IMAGES</key>
 				<string>YES</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>45</string>
+				<string>56</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>T8KX8P7FUS</string>
 				<key>ENABLE_APP_SANDBOX</key>
@@ -298,7 +298,7 @@
 				<key>MACOSX_DEPLOYMENT_TARGET</key>
 				<string>14.0</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.1.0</string>
+				<string>0.1.2</string>
 				<key>ONLY_ACTIVE_ARCH</key>
 				<string>YES</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
@@ -843,6 +843,7 @@
 			<key>outputPaths</key>
 			<array>
 				<string>$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/libhidapi.0.dylib</string>
+				<string>$(DWARF_DSYM_FOLDER_PATH)/libhidapi.0.dylib.dSYM</string>
 				<string>$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/HIDAPI-LICENSE.txt</string>
 			</array>
 			<key>runOnlyForDeploymentPostprocessing</key>
@@ -1004,7 +1005,7 @@
 				<key>COMBINE_HIDPI_IMAGES</key>
 				<string>YES</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>45</string>
+				<string>56</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>T8KX8P7FUS</string>
 				<key>ENABLE_APP_SANDBOX</key>
@@ -1023,7 +1024,7 @@
 				<key>MACOSX_DEPLOYMENT_TARGET</key>
 				<string>14.0</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.1.0</string>
+				<string>0.1.2</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>ai.fonado.macos</string>
 				<key>PRODUCT_NAME</key>

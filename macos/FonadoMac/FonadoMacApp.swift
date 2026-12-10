@@ -16,7 +16,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     let phone: PhoneStore
     let customer: CustomerAccount = {
         #if DEBUG
-        if TeamPreview.enabled || ProcessInfo.processInfo.arguments.contains("--preview-call-ui") {
+        if MacAppDelegate.runningChecks {
             return CustomerAccount(teamPreview: true)
         }
         #endif
@@ -42,6 +42,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
             let core = MacCallPreviewCore()
             phone = PhoneStore(previewCore: core)
             previewCore = core
+        } else if Self.runningChecks {
+            // CLI checks construct their own real SDK cores below. Startup
+            // must not restore a user's account or start a second live core.
+            phone = PhoneStore(previewCore: TeamPreviewCore())
         } else { phone = PhoneStore() }
         #else
         phone = PhoneStore()

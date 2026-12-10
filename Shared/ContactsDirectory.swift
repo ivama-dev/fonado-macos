@@ -11,6 +11,7 @@ final class ContactsDirectory: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     private var revision = 0
+    private var loadTask: Task<[DeviceContact], Error>?
 
     var canRead: Bool { access == .allowed || access == .limited }
 
@@ -40,8 +41,11 @@ final class ContactsDirectory: ObservableObject {
 
     func clear() {
         revision += 1
+        loadTask?.cancel()
+        loadTask = nil
         contacts = []
         isLoading = false
+        errorMessage = nil
     }
 
     func refresh() async {
@@ -53,21 +57,37 @@ final class ContactsDirectory: ObservableObject {
         }
     }
 
-    /// Keeps refresh state independent of Contacts I/O and permission prompts.
-    func refresh(currentAccess: () -> Access, using load: () async throws -> [DeviceContact]) async {
+    /// A new refresh or clear cancels the previous read instead of only discarding its result.
+    func refresh(currentAccess: () -> Access, using load: @escaping @MainActor () async throws -> [DeviceContact]) async {
         revision += 1
         let requestRevision = revision
+        loadTask?.cancel()
+        loadTask = nil
         access = currentAccess()
         contacts = []
         errorMessage = nil
         isLoading = canRead
         guard canRead else { return }
-        defer { if requestRevision == revision { isLoading = false } }
+        let worker = Task { @MainActor in
+            try Task.checkCancellation()
+            return try await load()
+        }
+        loadTask = worker
+        defer {
+            if requestRevision == revision {
+                loadTask = nil
+                isLoading = false
+            }
+        }
         do {
-            let result = try await load()
+            let result = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
             guard requestRevision == revision, !Task.isCancelled else { return }
             access = currentAccess()
             contacts = canRead ? result : []
+        } catch is CancellationError {
+            return
         } catch {
             guard requestRevision == revision, !Task.isCancelled else { return }
             access = currentAccess()

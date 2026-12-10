@@ -239,7 +239,7 @@ private struct MacMenuBarView: View {
     @State private var number = ""
 
     private var canDial: Bool {
-        phone.registration == .registered && !phone.busy && !number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !customer.accountDeletionPending && phone.registration == .registered && !phone.busy && !number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

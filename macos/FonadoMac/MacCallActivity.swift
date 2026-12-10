@@ -49,8 +49,11 @@ final class MacCallActivity: ObservableObject {
     private var sampledCallID: UUID?
     private var envelope = MacSpeechEnvelope()
     private var stopped = false
+    private var stateSampleScheduled = false
     #if DEBUG
     var isSampling: Bool { timer?.isValid == true }
+    var samplingInterval: TimeInterval? { timer?.timeInterval }
+    private(set) var stateSampleCount = 0
     #endif
 
     init(manager: CallManager) {
@@ -58,21 +61,13 @@ final class MacCallActivity: ObservableObject {
         observation = manager.objectWillChange.sink { [weak self] _ in
             // @Published sends before assignment. Read the complete state after
             // the event, including consultation swaps and SDK-confirmed endings.
-            Task { @MainActor [weak self] in self?.sampleNow() }
+            self?.scheduleStateSample()
         }
         sampleNow()
     }
     func sampleNow(now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard !stopped else { return }
         guard let manager, let call = manager.controlledCall else { reset(); return }
-        if timer == nil {
-            let timer = Timer(timeInterval: MacSpeechEnvelope.sampleInterval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sampleNow() }
-            }
-            timer.tolerance = 0.005
-            RunLoop.main.add(timer, forMode: .common)
-            self.timer = timer
-        }
         let state: State
         switch call.phase {
         case .incoming: state = .incoming
@@ -82,6 +77,9 @@ final class MacCallActivity: ObservableObject {
         case .active:
             state = call.isHeld || call.isRemoteHeld || call.holdPending ? .held : call.isMuted ? .muted : .active
         }
+        // A waveform needs frequent samples only while media is active. Other
+        // phases still update their elapsed time, without waking 25 times/sec.
+        updateTimer(interval: state == .active || state == .muted ? MacSpeechEnvelope.sampleInterval : 1)
         if sampledCallID != call.id { envelope.reset() }
         let levels = manager.callAudioLevels()
         if state == .active || state == .muted {
@@ -92,6 +90,31 @@ final class MacCallActivity: ObservableObject {
             level: envelope.level, levelsAvailable: levels.microphone != nil || levels.playback != nil, waveform: envelope.bars)
         sampledCallID = call.id
         if snapshot != next { snapshot = next }
+    }
+    private func scheduleStateSample() {
+        // A single manager event can publish several properties. Coalesce that
+        // burst and read its final state once, after @Published assignments.
+        guard !stopped, !stateSampleScheduled else { return }
+        stateSampleScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.stateSampleScheduled = false
+            guard !self.stopped else { return }
+            #if DEBUG
+            self.stateSampleCount += 1
+            #endif
+            self.sampleNow()
+        }
+    }
+    private func updateTimer(interval: TimeInterval) {
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleNow() }
+        }
+        timer.tolerance = interval < 1 ? 0.005 : 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
     static func duration(since start: Date, now: Date) -> String {
         let interval = now.timeIntervalSince(start)

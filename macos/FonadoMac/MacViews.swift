@@ -5,6 +5,7 @@ import SwiftUI
 enum MacStyle {
     static let accent = Color("AccentColor")
     static let action = Color("ActionColor")
+    static let contactLink = Color("ContactLinkColor")
     static let actionText = Color(red: 55 / 255, green: 55 / 255, blue: 55 / 255)
 }
 
@@ -85,21 +86,18 @@ struct MacRootView: View {
     @State private var availabilityPresented = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var previousColumnVisibility: NavigationSplitViewVisibility = .all
+    @State private var inspectorColumnChange: NavigationSplitViewVisibility?
+    @AppStorage("fonado.mac.sidebar.compact") private var prefersCompactSidebar = false
     var isPreview = false
     var isTeamPreview = false
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             VStack(alignment: .leading, spacing: 20) {
-                FonadoLogoView().padding(.horizontal, 16).padding(.top, 20)
-                List(selection: $destination) {
-                    if phone.call != nil {
-                        Label("Gespräch", systemImage: "phone.fill").tag(MacDestination.conversation)
-                    }
-                    ForEach(MacDestination.allCases.filter { $0 != .conversation && ($0 != .addressbook || customer.addressBookEnabled) }) { item in
-                        Label(item.rawValue, systemImage: item.symbol).tag(item)
-                    }
-                }.listStyle(.sidebar)
-                VStack(alignment: .leading, spacing: 8) {
+                sidebarNavigation(compact: false)
+                VStack(alignment: .leading, spacing: 10) {
+                    FonadoLogoView(width: 96)
+                        // Both logo variants have an 85-unit leading margin in their 1332-unit SVG canvas.
+                        .offset(x: -96 * 85 / 1332)
                     Label(phone.registration == .registered ? "Verbunden" : phone.registration.label,
                           systemImage: phone.registration == .registered ? "circle.fill" : "circle")
                         .font(.caption).foregroundStyle(phone.registration == .registered ? .green : .secondary)
@@ -113,11 +111,18 @@ struct MacRootView: View {
                 }.padding(16)
             }.navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 270)
         } detail: {
+            HStack(spacing: 0) {
+                if columnVisibility == .detailOnly {
+                    compactSidebar
+                    Divider()
+                }
             VStack(spacing: 0) {
                 if phone.call != nil && destination != .conversation {
                     MacCallReturnBar { destination = .conversation }
                 }
-                if phone.call != nil && destination == .conversation {
+                if customer.accountDeletionPending {
+                    MacAccountView()
+                } else if phone.call != nil && destination == .conversation {
                     MacCallView()
                 } else if destination == .diagnostics {
                     MacDiagnosticsView(diagnostics: phone.diagnostics)
@@ -148,10 +153,11 @@ struct MacRootView: View {
                     }.padding().background(.quaternary)
                 }
             }
-            .navigationTitle(phone.call != nil && destination == .conversation ? "Gespräch" :
+            .navigationTitle(customer.accountDeletionPending || customer.accountDeletionReceipt != nil ? "Kontolöschung" : phone.call != nil && destination == .conversation ? "Gespräch" :
                 (customer.needsPasswordSetup && !isPreview ? "Konto einrichten" : isPreview || customer.signedIn ? (destination?.rawValue ?? "Fonado") : "Anmelden"))
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .toolbar { ToolbarItemGroup { AvailabilityProfileMenu(); MacAudioMenu(isPresented: $audioPresented) } }
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .inspector(isPresented: $audioPresented) {
@@ -159,7 +165,18 @@ struct MacRootView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
                 .inspectorColumnWidth(min: 360, ideal: 360, max: 400)
         }
-        .onAppear { if isTeamPreview { destination = .team } }
+        .onAppear {
+            if prefersCompactSidebar { columnVisibility = .detailOnly }
+            if isTeamPreview { destination = .team }
+        }
+        .onChange(of: columnVisibility) { _, visibility in
+            if inspectorColumnChange == visibility {
+                inspectorColumnChange = nil
+            } else {
+                prefersCompactSidebar = visibility == .detailOnly
+                if audioPresented { previousColumnVisibility = visibility }
+            }
+        }
         .onChange(of: customer.addressBookEnabled) { _, enabled in
             if !enabled && destination == .addressbook { destination = .dial }
         }
@@ -177,8 +194,12 @@ struct MacRootView: View {
         .onChange(of: audioPresented) { _, presented in
             if presented {
                 previousColumnVisibility = columnVisibility
+                inspectorColumnChange = columnVisibility == .detailOnly ? nil : .detailOnly
                 columnVisibility = .detailOnly
-            } else { columnVisibility = previousColumnVisibility }
+            } else {
+                inspectorColumnChange = nil
+                columnVisibility = previousColumnVisibility
+            }
         }
         .onChange(of: phone.call?.id, initial: true) { _, id in
             if id != nil {
@@ -189,12 +210,90 @@ struct MacRootView: View {
             }
         }
     }
+
+    private var sidebarDestinations: [MacDestination] {
+        MacDestination.allCases.filter {
+            ($0 != .conversation || phone.call != nil) && ($0 != .addressbook || customer.addressBookEnabled)
+        }
+    }
+
+    private func sidebarNavigation(compact: Bool) -> some View {
+        List(selection: $destination) {
+            ForEach(sidebarDestinations) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.symbol)
+                        .imageScale(compact ? .large : .medium)
+                        .frame(width: 20)
+                    if !compact { Text(item.rawValue) }
+                }
+                .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+                .tag(item)
+                .help(item.rawValue)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(item.rawValue)
+                .accessibilityIdentifier("sidebar.destination.\(item.rawValue)")
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(compact ? .hidden : .automatic)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// The native split-view column can collapse, but navigation stays available.
+    /// Keep the detail view in the same HStack slot so toggling preserves its state.
+    private var compactSidebar: some View {
+        VStack(spacing: 12) {
+            sidebarNavigation(compact: true)
+            VStack(spacing: 14) {
+                Image("FonadoMenuBar")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 28, height: 28)
+                    .foregroundStyle(.primary)
+                    .accessibilityLabel("Fonado")
+                Image(systemName: phone.registration == .registered ? "circle.fill" : "circle")
+                    .font(.system(size: 9))
+                    .foregroundStyle(phone.registration == .registered ? .green : .secondary)
+                    .help(phone.registration == .registered ? "Verbunden" : phone.registration.label)
+                    .accessibilityLabel(phone.registration == .registered ? "Verbunden" : phone.registration.label)
+                if customer.teamContext != nil {
+                    Button { availabilityPresented = true } label: {
+                        Image(systemName: "slider.horizontal.3").frame(width: 32, height: 28)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(compactProfileHelp)
+                    .accessibilityLabel("Profile verwalten")
+                    .accessibilityIdentifier("sidebar.profiles")
+                } else {
+                    Toggle(isOn: $phone.doNotDisturb) {
+                        Label("Nicht stören", systemImage: "moon")
+                    }
+                    .toggleStyle(.button)
+                    .labelStyle(.iconOnly)
+                    .help("Nicht stören")
+                    .accessibilityLabel("Nicht stören")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 16)
+        }
+        .frame(width: 64)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityIdentifier("sidebar.compact")
+    }
+
+    private var compactProfileHelp: String {
+        guard let membership = customer.activeCloudMembership else { return "Profile verwalten" }
+        return "Profile verwalten · \(membership.name) · Nebenstelle \(membership.number ?? "–")"
+    }
 }
 
 struct MacAccountView: View {
     @EnvironmentObject private var phone: PhoneStore
     @EnvironmentObject private var customer: CustomerAccount
     @State private var usePassword = false
+    @State private var deletionPresented = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -204,11 +303,30 @@ struct MacAccountView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                Text(customer.signedIn ? "Dein Fonado-Konto" : "Willkommen auf deinem Mac")
+                Text(customer.accountDeletionPending || customer.accountDeletionReceipt != nil ? "Deine Kontolöschung" : customer.signedIn ? "Dein Fonado-Konto" : "Willkommen auf deinem Mac")
                     .font(.largeTitle.bold())
-                Text(customer.signedIn ? customer.email : "Melde dich an. Deine Firma und Nebenstelle werden automatisch eingerichtet.")
-                    .foregroundStyle(.secondary)
-                if !customer.signedIn {
+                if customer.accountDeletionPending || customer.signedIn {
+                    Text(customer.email).foregroundStyle(.secondary)
+                } else if customer.accountDeletionReceipt == nil {
+                    Text("Melde dich an. Deine Firma und Nebenstelle werden automatisch eingerichtet.")
+                        .foregroundStyle(.secondary)
+                }
+                if let receipt = customer.accountDeletionReceipt {
+                    MacAccountDeletionReceiptView(receipt: receipt)
+                    if !customer.accountDeletionPending {
+                        Button("Bestätigung schließen") { customer.dismissAccountDeletionReceipt() }
+                    }
+                }
+                if customer.accountDeletionPending {
+                    GroupBox("Löschanfrage bestätigen") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(customer.accountDeletionReceipt == nil
+                                 ? "Deine Anfrage wurde noch nicht eindeutig bestätigt. Prüfe den Eingang erneut. Dabei wird dieselbe Anfrage verwendet."
+                                 : "Die Anfrage ist eingegangen. Die lokale Bereinigung muss noch abgeschlossen werden.")
+                            Button("Erneut versuchen") { Task { await customer.requestAccountDeletion(confirmation: "") } }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }
+                } else if !customer.signedIn && customer.accountDeletionReceipt == nil {
                     VStack(alignment: .leading, spacing: 14) {
                         TextField("E-Mail-Adresse", text: $customer.email).textContentType(.emailAddress)
                         Picker("Anmelden mit", selection: $usePassword) {
@@ -232,7 +350,7 @@ struct MacAccountView: View {
                             Button("Neuen Code senden") { Task { await customer.sendCode() } }
                         }
                     }.textFieldStyle(.roundedBorder).controlSize(.large).frame(maxWidth: 380)
-                } else {
+                } else if customer.signedIn {
                     if !customer.passwordManaged && (!customer.rememberedDevice || customer.needsPasswordSetup) {
                         GroupBox {
                             VStack(alignment: .leading, spacing: 14) {
@@ -301,19 +419,106 @@ struct MacAccountView: View {
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
                         Button("Status aktualisieren") { Task { await customer.refresh() } }
-                        Link("Profilbild ändern", destination: URL(string: "https://dev.fonado.app/kunden/?section=profile")!).foregroundStyle(MacStyle.accent)
-                        Link("Kundenbereich öffnen", destination: URL(string: "https://dev.fonado.app/kunden/")!).foregroundStyle(MacStyle.accent)
+                        Link("Profilbild ändern", destination: URL(string: "https://app.fonado.ai/kunden/?section=profile")!).foregroundStyle(MacStyle.accent)
+                        Link("Kundenbereich öffnen", destination: URL(string: "https://app.fonado.ai/kunden/")!).foregroundStyle(MacStyle.accent)
                     }
                     Button("Abmelden") { Task { await customer.signOut() } }.disabled(phone.busy)
+                    Button("Konto löschen", role: .destructive) { deletionPresented = true }
+                        .disabled(phone.busy)
                 }
+                Link("Datenschutzerklärung", destination: URL(string: "https://fonado.ai/datenschutz/")!)
+                    .foregroundStyle(MacStyle.accent)
                 if customer.busy { ProgressView("Bitte warten …") }
                 if !customer.message.isEmpty { Text(customer.message).textSelection(.enabled) }
                 if !customer.cloudMessage.isEmpty { Text(customer.cloudMessage).foregroundStyle(.secondary) }
             }.frame(maxWidth: 580, alignment: .leading).padding(36).frame(maxWidth: .infinity, alignment: .leading)
         }.disabled(customer.busy)
+        .sheet(isPresented: $deletionPresented) {
+            MacScaledPresentation { MacAccountDeletionView() }
+        }
         .onDisappear { customer.password = ""; customer.passwordConfirmation = "" }
     }
     private func login() { Task { await customer.signInWithPassword() } }
+}
+
+private struct MacAccountDeletionReceiptView: View {
+    let receipt: CustomerAccountDeletionReceipt
+    var body: some View {
+        GroupBox("Löschanfrage eingegangen") {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Deine Anfrage ist gespeichert", systemImage: "checkmark.circle")
+                Text(receipt.message)
+                LabeledContent("Bearbeitung bis", value: Date(timeIntervalSince1970: TimeInterval(receipt.complete_by)).formatted(date: .abbreviated, time: .omitted))
+                Text("Anfragenummer: \(receipt.request_id)").font(.footnote).textSelection(.enabled)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+        }
+    }
+}
+
+private struct MacAccountDeletionView: View {
+    @EnvironmentObject private var phone: PhoneStore
+    @EnvironmentObject private var customer: CustomerAccount
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmation = ""
+    @State private var showConfirmation = false
+    private var canSubmit: Bool {
+        !customer.busy && !phone.busy && !customer.accountDeletionPending
+            && confirmation.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == customer.email.lowercased()
+            && !customer.email.isEmpty
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Konto löschen").font(.title.bold())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let receipt = customer.accountDeletionReceipt {
+                        MacAccountDeletionReceiptView(receipt: receipt)
+                    } else if customer.accountDeletionPending {
+                        Text("Deine Anfrage wurde noch nicht eindeutig bestätigt. Prüfe den Eingang erneut. Dabei wird dieselbe Anfrage verwendet.")
+                        Button("Erneut versuchen") { Task { await customer.requestAccountDeletion(confirmation: "") } }
+                    } else {
+                        Text(customer.email).font(.headline)
+                        Text("Mit deiner Anfrage werden dein persönliches Konto und die zugehörigen personenbezogenen Daten zur Löschung vorgemerkt. Dein Zugang wird nach Eingang gesperrt und du wirst abgemeldet.")
+                        Text("Wir bearbeiten die Löschung innerhalb von 30 Tagen. Du erhältst eine Bestätigung an deine E-Mail-Adresse, sobald die Bearbeitung abgeschlossen ist.")
+                        GroupBox("Firmendaten und Verträge") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Gemeinsam genutzte Firmendaten und Verträge werden durch diese Anfrage nicht gelöscht oder gekündigt. Daten, die wir aufgrund gesetzlicher Pflichten aufbewahren müssen, bleiben nur für diesen Zweck erhalten.")
+                                Text("Wenn du eine Firma verwaltest, stimmen wir die Übergabe oder Schließung mit dir ab. Die Anfrage betrifft dein persönliches Konto und löscht keine Konten anderer Personen.")
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        }
+                        Text("Gib zur Bestätigung die E-Mail-Adresse deines angemeldeten Kontos ein.")
+                        TextField("E-Mail-Adresse", text: $confirmation)
+                            .textContentType(.emailAddress).textFieldStyle(.roundedBorder)
+                        if phone.busy { Text("Bitte zuerst das Gespräch beenden.").foregroundStyle(.secondary) }
+                        Button("Kontolöschung beantragen", role: .destructive) { showConfirmation = true }
+                            .disabled(!canSubmit)
+                    }
+                    if customer.accountDeletionReceipt != nil && customer.accountDeletionPending {
+                        Text("Die Anfrage ist eingegangen. Die lokale Bereinigung muss noch abgeschlossen werden.")
+                        Button("Erneut versuchen") { Task { await customer.requestAccountDeletion(confirmation: "") } }
+                    }
+                    if customer.busy { ProgressView("Anfrage wird übermittelt …") }
+                    if !customer.message.isEmpty { Text(customer.message).textSelection(.enabled) }
+                    Link("Datenschutzerklärung", destination: URL(string: "https://fonado.ai/datenschutz/")!)
+                        .foregroundStyle(MacStyle.accent)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("Schließen") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(28).frame(width: 560, height: 640)
+        .disabled(customer.busy)
+        .confirmationDialog("Löschung deines Fonado-Kontos beantragen?", isPresented: $showConfirmation, titleVisibility: .visible) {
+            Button("Kontolöschung verbindlich beantragen", role: .destructive) {
+                Task { await customer.requestAccountDeletion(confirmation: confirmation) }
+            }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Dein Zugang wird gesperrt. Die Anfrage betrifft \(customer.email). Firmenverträge bleiben bestehen.")
+        }
+    }
 }
 
 struct MacDialView: View {
@@ -354,7 +559,6 @@ struct MacDialView: View {
 }
 
 struct MacContactRow: View {
-    @EnvironmentObject private var phone: PhoneStore
     @EnvironmentObject private var customer: CustomerAccount
     let contact: Contact
     var body: some View {
@@ -366,12 +570,37 @@ struct MacContactRow: View {
                 if let member = customer.presenceMember(for:contact) { PresenceStatusView(userID:member.id) }
             }
             Spacer()
-            Button { phone.toggleFavorite(contact) } label: {
-                Image(systemName: phone.favorites.contains(where: { $0.id == contact.id }) ? "star.fill" : "star")
-            }.buttonStyle(.borderless).help("Favorit umschalten")
-            Button { phone.start(contact) } label: { Image(systemName: "phone.fill") }
-                .disabled(phone.busy || phone.registration != .registered).help("Anrufen")
+            MacContactActions(contact: contact)
         }.padding(.vertical, 5)
+    }
+}
+
+struct MacContactActions: View {
+    @EnvironmentObject private var phone: PhoneStore
+    let contact: Contact
+    var phoneLabel = "Telefon"
+
+    var body: some View {
+        let isFavorite = phone.favorites.contains { $0.id == contact.id }
+        Button {
+            phone.toggleFavorite(contact)
+        } label: {
+            Image(systemName: isFavorite ? "star.fill" : "star")
+        }
+        .buttonStyle(.borderless)
+        .help(isFavorite ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen")
+        .accessibilityLabel(isFavorite ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen")
+        .accessibilityValue("\(phoneLabel) \(contact.number)")
+
+        Button {
+            phone.start(contact)
+        } label: {
+            Image(systemName: "phone.fill")
+        }
+        .disabled(phone.busy || phone.registration != .registered)
+        .help("Anrufen")
+        .accessibilityLabel("\(phoneLabel) anrufen")
+        .accessibilityValue(contact.number)
     }
 }
 
