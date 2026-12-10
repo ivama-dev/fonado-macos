@@ -797,6 +797,8 @@ struct MacRecentsView: View {
         .onChange(of: scope) { _, updated in
             addressBook.setScope(updated)
             detailCall = nil
+            deleteCandidate = nil
+            deleteConfirmation = false
         }
         .onDisappear { addressBook.setScope(nil) }
         .toolbar {

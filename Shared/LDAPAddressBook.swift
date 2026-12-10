@@ -189,7 +189,11 @@ final class RecentCallAddressBook: ObservableObject {
         let canonical = cleaned.hasPrefix("00") ? "+" + cleaned.dropFirst(2) : cleaned
         let digits = canonical.hasPrefix("+") ? canonical.dropFirst() : canonical[...]
         guard (7...20).contains(digits.count), digits.allSatisfy({ "0123456789".contains($0) }) else { return nil }
-        // The server knows the tenant's country code for national numbers.
+        // Preserve international (0) notation for the server's country-aware normalization.
+        if number.range(of: #"^(?:\+|00)[1-9][0-9]{0,2}\s*\(0\)"#, options: .regularExpression) != nil {
+            return number.hasPrefix("00") ? "+" + number.dropFirst(2) : number
+        }
+        // The server also knows the tenant's country code for national numbers.
         return canonical
     }
 

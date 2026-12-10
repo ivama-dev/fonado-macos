@@ -119,6 +119,7 @@ struct LDAPAddressBookChecks {
         let national = historyContact("0664 1234567")
         let original = RecentCall(contact: international, date: Date(), detail: "Eingehend", missed: true, incoming: true)
         precondition(RecentCallAddressBook.lookupNumber(for: national) == "06641234567")
+        precondition(RecentCallAddressBook.lookupNumber(for: historyContact("0043 (0) 664 1234567")) == "+43 (0) 664 1234567")
         for value in [historyContact("500"), historyContact("anonymous", name: "Unbekannte Rufnummer"),
                       historyContact("*1234567"), historyContact("+43+1234567"),
                       historyContact("+436641234567", name: "Vorhandener Name")] {
