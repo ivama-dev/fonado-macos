@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 # The universal App Store record shares ai.fonado.ios across Apple platforms.
 # Ordinary local Mac builds continue to use ai.fonado.macos.
-STORE_BUILD_NUMBER="${FONADO_STORE_BUILD_NUMBER:-56}"
+STORE_BUILD_NUMBER="${FONADO_STORE_BUILD_NUMBER:-57}"
 STORE_OUTPUT_DIR="${FONADO_STORE_OUTPUT_DIR:-/private/tmp/FonadoMacAppStore}"
 STORE_PACKAGE_DIR="${FONADO_STORE_PACKAGE_DIR:-$PWD/build/MacSourcePackages}"
 mkdir -p "$STORE_OUTPUT_DIR"

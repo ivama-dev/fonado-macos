@@ -740,17 +740,28 @@ private struct MacFavoriteGroupEditor: View {
 
 struct MacRecentsView: View {
     @EnvironmentObject private var phone: PhoneStore
+    @EnvironmentObject private var customer: CustomerAccount
+    @StateObject private var addressBook = RecentCallAddressBook()
+    @State private var lookupRefresh = UUID()
     @State private var detailCall: RecentCall?
     @State private var deleteCandidate: RecentCall?
     @State private var deleteConfirmation = false
+
+    private struct LookupKey: Equatable {
+        let scope: RecentCallAddressBook.Scope?
+        let contact: Contact
+        let refresh: UUID
+    }
+
     var body: some View {
+        let scope = customer.recentAddressBookScope
         Group {
             if phone.recents.isEmpty {
                 ContentUnavailableView("Noch keine Anrufe", systemImage: "clock", description: Text(phone.manager.historyStatus.isEmpty ? "Deine Gespräche erscheinen hier." : phone.manager.historyStatus))
             } else {
                 List(phone.recents) { recent in
                     VStack(alignment: .leading, spacing: 4) {
-                        MacContactRow(contact: recent.contact)
+                        MacContactRow(contact: addressBook.displayContact(recent.contact, scope: scope))
                         HStack {
                             Text(recent.missed ? "Verpasst" : recent.detail).foregroundStyle(recent.missed ? .red : .secondary)
                             if let duration = recent.duration, duration > 0 {
@@ -768,6 +779,12 @@ struct MacRecentsView: View {
                         }.font(.caption).foregroundStyle(.secondary)
                     }.padding(.vertical, 4)
                         .contextMenu { actions(for: recent) }
+                        .task(id: LookupKey(scope: scope, contact: recent.contact, refresh: lookupRefresh)) {
+                            guard !Task.isCancelled, let scope, customer.recentAddressBookScope == scope else { return }
+                            addressBook.enqueue(recent.contact, scope: scope) { number in
+                                try await customer.lookupRecentAddressBook(number, scope: scope)
+                            }
+                        }
                 }
             }
         }
@@ -777,14 +794,25 @@ struct MacRecentsView: View {
             }
         }
         .onAppear { phone.manager.onHistoryRefresh?() }
+        .onChange(of: scope) { _, updated in
+            addressBook.setScope(updated)
+            detailCall = nil
+        }
+        .onDisappear { addressBook.setScope(nil) }
         .toolbar {
             ToolbarItem {
-                Button { phone.manager.onHistoryRefresh?() } label: {
+                Button {
+                    addressBook.setScope(scope, reload: true)
+                    lookupRefresh = UUID()
+                    phone.manager.onHistoryRefresh?()
+                } label: {
                     Label("Anrufliste aktualisieren", systemImage: "arrow.clockwise")
                 }.disabled(phone.manager.onHistoryRefresh == nil)
             }
         }
-        .sheet(item: $detailCall) { recent in MacScaledPresentation { MacRecentCallDetails(recent: recent) } }
+        .sheet(item: $detailCall) { recent in
+            MacScaledPresentation { MacRecentCallDetails(recent: recent, addressBook: addressBook) }
+        }
         .alert("Anruf löschen?", isPresented: $deleteConfirmation, presenting: deleteCandidate) { recent in
             Button("Abbrechen", role: .cancel) { deleteCandidate = nil }
             Button("Löschen", role: .destructive) {
@@ -810,7 +838,9 @@ struct MacRecentsView: View {
 
 private struct MacRecentCallDetails: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var customer: CustomerAccount
     let recent: RecentCall
+    @ObservedObject var addressBook: RecentCallAddressBook
     private var durationText: String {
         guard let duration = recent.duration else { return "Nicht erfasst" }
         let seconds = Int(duration)
@@ -819,7 +849,7 @@ private struct MacRecentCallDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Anrufdetails").font(.title2.bold())
-            Text(recent.contact.name).font(.headline)
+            Text(addressBook.displayContact(recent.contact, scope: customer.recentAddressBookScope).name).font(.headline)
             if recent.contact.number != "anonymous" {
                 LabeledContent("Rufnummer", value: recent.contact.number).textSelection(.enabled)
             }

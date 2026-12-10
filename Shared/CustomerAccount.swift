@@ -477,6 +477,9 @@ final class CustomerAccount: ObservableObject {
             }
             let text = (try? JSONDecoder().decode(Failure.self, from: data).error) ?? "Kontodienst vorübergehend nicht erreichbar."
             if cloud && path == "favorites" && http.statusCode == 409 { throw FavoriteError.serverConflict }
+            if cloud && path == "addressbook/lookup" && http.statusCode == 429 {
+                throw LDAPAddressBookError.rateLimited
+            }
             if cloud && path.hasPrefix("addressbook/") && [403, 404].contains(http.statusCode) {
                 throw LDAPAddressBookError.unavailable
             }
@@ -690,16 +693,43 @@ final class CustomerAccount: ObservableObject {
         }
     }
 
+    var recentAddressBookScope: RecentCallAddressBook.Scope? {
+        guard signedIn, addressBook.enabled, addressBook.configured,
+              let context = addressBook.context, context.accountID == accountID,
+              activeCloudMembership?.id == context.tenantID,
+              let historyGeneration = historySync?.generationForAddressBook(user: context.accountID, tenant: context.tenantID)
+        else { return nil }
+        return .init(team: context, historyGeneration: historyGeneration)
+    }
+
+    func lookupRecentAddressBook(_ number: String, scope: RecentCallAddressBook.Scope) async throws -> Contact? {
+        guard recentAddressBookScope == scope else { throw CancellationError() }
+        let contact = try await fetchAddressBookContact(number, tenant: scope.team.tenantID)
+        try Task.checkCancellation()
+        guard recentAddressBookScope == scope else { throw CancellationError() }
+        guard let contact,
+              !contact.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  || !contact.company.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return Contact(id: "ldap:" + contact.id, name: contact.cardName,
+                       role: contact.cardCompany ?? "Adressbuch", number: number)
+    }
+
+    private func fetchAddressBookContact(_ number: String, tenant: String) async throws -> LDAPContact? {
+        struct Result: Decodable { let tenant_id: String; let contact: LDAPContact? }
+        let result: Result = try await requestData("addressbook/lookup",
+            bodyData: JSONEncoder().encode(["tenant_id": tenant, "number": number]), cloud: true)
+        guard result.tenant_id == tenant else { throw CocoaError(.fileReadCorruptFile) }
+        return result.contact
+    }
+
     private func lookupAddressBook(_ number: String) async -> Contact? {
         guard signedIn, let tenant = activeCloudMembership else { return nil }
         let generation = loginGeneration
-        struct Result: Decodable { let tenant_id: String; let contact: LDAPContact? }
         do {
-            let result: Result = try await requestData("addressbook/lookup",
-                bodyData: JSONEncoder().encode(["tenant_id": tenant.id, "number": number]), cloud: true)
+            let match = try await fetchAddressBookContact(number, tenant: tenant.id)
             guard !Task.isCancelled, loginGeneration == generation,
-                  activeCloudMembership?.id == tenant.id, result.tenant_id == tenant.id,
-                  let contact = result.contact else { return nil }
+                  activeCloudMembership?.id == tenant.id, let contact = match else { return nil }
             return Contact(id: "ldap:" + contact.id, name: contact.name,
                            role: contact.company.isEmpty ? "Adressbuch" : contact.company, number: number)
         } catch { return nil }
@@ -1682,6 +1712,10 @@ private final class CloudCallHistorySync {
         manager.onHistoryDelete = { [weak self] ids in Task { await self?.remove(ids) } }
     }
     deinit { polling?.cancel() }
+    func generationForAddressBook(user: String, tenant: String) -> UUID? {
+        guard context == Context(user: user, tenant: tenant) else { return nil }
+        return generation
+    }
     private func cacheURL(_ context: Context) -> URL {
         let key = SHA256.hash(data: Data((context.user + "\n" + context.tenant).utf8)).map { String(format: "%02x", $0) }.joined()
         return cacheDirectory.appendingPathComponent("\(key).json")
