@@ -5,6 +5,14 @@ final class FakeSIPCore: SIPCore {
     var onEvent: ((SIPEvent) -> Void)?
     var lastID: UUID?
     var invited: [String] = []
+    var pulls: [UUID] = []
+    var onPull: (() -> Void)?
+    func invitePull(_ grant: CallPullGrant, account: SIPAccount, id: UUID) throws {
+        onPull?()
+        if throwOnInvite { throw PhoneError.message(grant.token) }
+        precondition(grant.token == String(repeating: "a", count: 32))
+        lastID = id; pulls.append(id)
+    }
     var answered: [UUID] = []
     var ended: [UUID] = []
     var directTransfers: [(UUID, String)] = []
@@ -101,6 +109,270 @@ struct CallFlowChecks {
     @MainActor
     static func settle() async { for _ in 0..<12 { await Task.yield() } }
     @MainActor
+    static func checkCallPull() async throws {
+        let secret = String(repeating: "a", count: 32)
+        func grant(_ token: String, peer: String? = "531", ttl: Int = 15) throws -> CallPullGrant {
+            let body: [String: Any] = ["pull_token": token, "peer_number": peer ?? NSNull() as Any, "expires_in": ttl]
+            return try JSONDecoder().decode(CallPullGrant.self, from: JSONSerialization.data(withJSONObject: body))
+        }
+        let good = try grant(secret)
+        let hidden = try grant(secret, peer: nil)
+        precondition(good.isValid(since: .now) && !good.isValid(since: .now.advanced(by: .seconds(-16))))
+        let core = FakeSIPCore(), audio = FakeAudio(), diagnostics = Diagnostics()
+        let manager = CallManager(core: core, audio: audio, diagnostics: diagnostics)
+        manager.resolveConnectedExtension = { Contact(id: $0, name: "Team", role: "", number: $0) }
+        var account = SIPAccount()
+        account.server = "pbx.example.test"; account.domain = account.server
+        account.username = "test"; account.mediaEncryption = .srtp
+        manager.pullCall(account: account) { preconditionFailure("Unregistered") }
+        core.onEvent?(.registration(.registered))
+        var insecure = account; insecure.transport = .udp
+        manager.pullCall(account: insecure) { preconditionFailure("Plain SIP") }
+        insecure = account; insecure.mediaEncryption = .none
+        manager.pullCall(account: insecure) { preconditionFailure("Plain RTP") }
+        audio.permitted = false
+        manager.pullCall(account: account) { preconditionFailure("Missing microphone permission") }
+        await settle()
+        precondition(!manager.busy && manager.notice?.contains("Mikrofon") == true)
+        audio.permitted = true
+        for bad in try [grant(secret.uppercased()), grant(secret + "\r\nX-Test: injected"),
+                        grant(""), grant(secret, ttl: 16), grant(secret, ttl: 0), grant(secret, peer: "*89")] {
+            manager.pullCall(account: account) { bad }
+            await settle()
+            precondition(!manager.busy && manager.notice != nil && core.pulls.isEmpty && audio.prepared == 0)
+        }
+        manager.pullCall(account: account) { throw CallPullError.unavailable }
+        await settle()
+        precondition(!manager.busy && manager.notice?.contains("nicht mehr") == true && core.pulls.isEmpty)
+        var waiting: CheckedContinuation<CallPullGrant, Never>?
+        manager.pullCall(account: account) { await withCheckedContinuation { waiting = $0 } }
+        await settle()
+        precondition(manager.busy && manager.preparingPull)
+        manager.cancelCallPull()
+        waiting!.resume(returning: good)
+        await settle()
+        precondition(!manager.busy && core.pulls.isEmpty)
+        manager.pullCall(account: account) { await withCheckedContinuation { waiting = $0 } }
+        await settle()
+        let incoming = UUID()
+        core.emit(incoming, .incoming)
+        waiting!.resume(returning: good)
+        await settle()
+        precondition(manager.call?.id == incoming && !manager.preparingPull && core.pulls.isEmpty)
+        core.emit(incoming, .ended)
+        let originalRecents = manager.recents.count, releases = audio.released
+        manager.pullCall(account: account) { core.onEvent?(.registration(.offline)); return good }
+        await settle()
+        precondition(!manager.busy && core.pulls.isEmpty)
+        core.onEvent?(.registration(.registered))
+        core.throwOnInvite = true
+        manager.pullCall(account: account) { good }
+        await settle()
+        precondition(!manager.busy && !manager.notice!.contains(secret) && audio.released == releases + 1)
+        core.throwOnInvite = false
+        core.onPull = { precondition(audio.prepared == 2) }
+        manager.pullCall(account: account) { good }
+        manager.pullCall(account: account) { preconditionFailure("Double click") }
+        manager.dial("555")
+        await settle()
+        core.onPull = nil
+        let first = manager.call!.id
+        precondition(core.pulls == [first] && core.invited.isEmpty && manager.call?.displayedContact.name == "Team")
+        core.onEvent?(.call(SIPCallEvent(id: first, number: "*89", displayName: "*89", state: .active)))
+        precondition(manager.call?.displayedContact.number == "531" && !manager.preparingPull)
+        manager.pullCall(account: account) { preconditionFailure("Already in a call") }
+        manager.toggleMute(); precondition(core.muted)
+        manager.end(); precondition(core.ended == [first])
+        core.emit(first, .ended)
+        precondition(!manager.busy && audio.released == releases + 2)
+        manager.pullCall(account: account) { hidden }
+        await settle()
+        let second = manager.call!.id
+        core.emit(second, .active)
+        core.onEvent?(.connectedLine(second, .number("123")))
+        precondition(manager.call?.displayedContact.name == "Anonym")
+        core.emit(second, .ended)
+        manager.pullCall(account: account) { good }
+        await settle()
+        core.emit(manager.call!.id, .failed(403))
+        precondition(!manager.busy && manager.notice?.contains("SIP 403") == true && audio.released == releases + 4)
+        precondition(manager.recents.count == originalRecents && diagnostics.entries.allSatisfy {
+            !$0.message.contains(secret) && !$0.message.contains("*89")
+        })
+        let trace = "channel sent\r\nINVITE sip:102@pbx SIP/2.0\r\nx-FonAdo-PulL: " + secret + "\r\n\r\n"
+        precondition(SIPTracePacket.sanitized(trace) == nil)
+        precondition(SIPTracePacket.sanitized("channel sent\r\nINVITE sip:*89@pbx SIP/2.0\r\n\r\n") == nil)
+        print("PASS: call pull authorization, expiry, TLS/SRTP, audio, cancellation, privacy and no ordinary dial fallback")
+    }
+
+    @MainActor
+    static func checkConnectedLine() async {
+        let header = #""Untrusted name" <sip:530@192.0.2.1:5061>"#
+        let update = SIPConnectedLine.parse(header)!
+        precondition(update == .number("530"))
+        precondition(SIPConnectedLine.parse("<sips:+4322222222@pbx.example.test;user=phone>") == .number("+4322222222"))
+        precondition(SIPConnectedLine.parse(header, privacy: "none") == update)
+        precondition(SIPConnectedLine.parse(header, privacy: "id;critical") == .hidden)
+        precondition(SIPConnectedLine.parse(header, mask: 8) == .hidden)
+        precondition(SIPConnectedLine.parse("<sip:anonymous@anonymous.invalid>") == .hidden)
+        precondition(SIPConnectedLine.parse("<sip:anonymous@192.0.2.1>") == .hidden)
+        precondition(SIPConnectedLine.parse("<sip:530@anonymous.invalid>") == .hidden)
+        precondition(SIPConnectedLine.parse(#""Private" <sip:530@pbx.example.test>"#) == .hidden)
+        for malformed in ["", "530", "sip:ext530@pbx", "<sip:530@pbx>,<sip:540@pbx>",
+                          "<sip:530@pbx>\r\nPrivacy: none", "<sip:530:pw@pbx>", "sip:530@pbx?to=evil"] {
+            precondition(SIPConnectedLine.parse(malformed) == nil)
+        }
+        let core = FakeSIPCore()
+        let manager = CallManager(core: core, audio: FakeAudio(), diagnostics: Diagnostics())
+        var resolved: [String] = []
+        manager.resolveConnectedExtension = { number in
+            resolved.append(number)
+            return Contact(id: number, name: "Team member", role: "Team", number: number)
+        }
+        core.onEvent?(.registration(.registered))
+        manager.start(Contact(id: "source", name: "Original", role: "Team", number: "510"))
+        await settle()
+        let id = manager.call!.id
+        core.onEvent?(.connectedLine(id, update))
+        core.emit(id, .active)
+        core.onEvent?(.connectedLine(UUID(), update))
+        core.onEvent?(.connectedLine(id, .number("510")))
+        precondition(manager.call?.displayedContact.name == "Original" && resolved.isEmpty)
+        core.emit(id, .remoteHeld)
+        core.onEvent?(.connectedLine(id, update))
+        precondition(manager.call?.isRemoteHeld == true && manager.call?.displayedContact.name == "Team member")
+        core.emit(id, .active)
+        core.onEvent?(.connectedLine(id, update))
+        precondition(resolved == ["530"] && manager.call?.displayedContact.number == "530")
+        precondition(manager.call?.original.number == "510" && manager.call?.original.name == "Original")
+        manager.beginConsultation("540")
+        core.emit(id, .held)
+        let second = manager.consultation!.id
+        core.emit(second, .active)
+        core.onEvent?(.connectedLine(second, .number("560")))
+        core.onEvent?(.connectedLine(id, .number("570")))
+        precondition(manager.controlledCall?.displayedContact.number == "540" && manager.call?.displayedContact.number == "530")
+        manager.returnToOriginal()
+        core.emit(second, .ended)
+        core.emit(id, .active)
+        core.onEvent?(.connectedLine(id, .number("+4322222222")))
+        precondition(manager.call?.displayedContact.name == "+4322222222")
+        core.onEvent?(.connectedLine(id, .hidden))
+        core.onEvent?(.connectedLine(id, update))
+        precondition(manager.call?.displayedContact.name == "Anonym" && resolved == ["530"])
+        core.emit(id, .ended)
+        precondition(manager.recents.first?.contact.name == "Original" && manager.recents.first?.contact.number == "510")
+
+        // Re-INVITEs retain the dialog's original From. Only the new asserted
+        // identity may change the live display, even on an ordinary host IP.
+        let leg = UUID()
+        func originalFrom(_ state: SIPCallState) {
+            core.onEvent?(.call(SIPCallEvent(id: leg, number: "100", displayName: "Original", state: state)))
+        }
+        originalFrom(.incoming)
+        originalFrom(.active)
+        core.onEvent?(.connectedLine(leg, SIPConnectedLine.parse("<sip:102@127.0.0.1>")!))
+        originalFrom(.active)
+        precondition(manager.call?.displayedContact.number == "102" && manager.call?.displayedContact.name == "Team member")
+        let hidden = SIPConnectedLine.parse("<sip:anonymous@127.0.0.1>")
+        precondition(hidden == .hidden)
+        core.onEvent?(.connectedLine(leg, hidden!))
+        originalFrom(.active)
+        precondition(manager.call?.displayedContact.name == "Anonym" && resolved == ["530", "102"])
+        core.emit(leg, .ended)
+        precondition(manager.recents.first?.contact.number == "100")
+        resolved.removeAll()
+
+        let incoming = UUID()
+        manager.resolveContact = { _ in preconditionFailure("Never resolve a withheld number") }
+        core.onEvent?(.call(SIPCallEvent(id: incoming, number: "anonymous", displayName: "Anonym", state: .incoming)))
+        core.emit(incoming, .active)
+        core.onEvent?(.connectedLine(incoming, update))
+        await settle()
+        precondition(manager.call?.displayedContact.name == "Anonym" && resolved.isEmpty)
+        core.emit(incoming, .ended)
+        print("PASS: live connected line only, restricted identities, exact team match, separate consultation and original history")
+    }
+
+    @MainActor
+    static func checkCallFailureMessages() async {
+        for (code, message) in [(486, "Der Anschluss ist besetzt."), (600, "Der Anschluss ist besetzt."),
+                                (603, "Der Anruf wurde abgewiesen."), (403, "Anruf fehlgeschlagen (SIP 403).")] {
+            let core = FakeSIPCore()
+            let manager = CallManager(core: core, audio: FakeAudio(), diagnostics: Diagnostics())
+            core.onEvent?(.registration(.registered))
+            manager.dial("510")
+            await settle()
+            core.emit(manager.call!.id, .failed(code))
+            precondition(!manager.busy && manager.notice == message)
+
+            let caller = UUID()
+            core.emit(caller, .incoming)
+            core.emit(caller, .active)
+            manager.beginConsultation("510")
+            core.emit(caller, .held)
+            core.emit(manager.consultation!.id, .failed(code))
+            let reason = code == 403 ? "Rückfrage fehlgeschlagen (SIP 403)." : message
+            precondition(manager.notice == reason + " Das ursprüngliche Gespräch wird fortgesetzt.")
+            precondition(manager.consultation == nil && manager.call?.id == caller && core.holds == [true, false])
+            core.emit(caller, .active)
+            core.emit(caller, .ended)
+        }
+        print("PASS: busy, declined and neutral SIP failure messages for calls and consultations, including return to original")
+    }
+
+    @MainActor
+    static func checkTransferRecovery() async {
+        for result in ["failure", "timeout", "timeout-with-consult", "late-success"] {
+            let core = FakeSIPCore()
+            let manager = CallManager(core: core, audio: FakeAudio(), diagnostics: Diagnostics(),
+                                      transferDeadline: result == "failure" ? .seconds(25) : .zero)
+            let caller = UUID()
+            core.emit(caller, .incoming)
+            core.emit(caller, .active)
+            manager.beginConsultation("dav 42")
+            manager.transferDirect("dav 42")
+            precondition(core.holds.isEmpty && core.directTransfers.isEmpty && core.invited.isEmpty)
+            manager.beginConsultation("510")
+            core.emit(caller, .held)
+            let destination = manager.consultation!.id
+            core.emit(destination, .active)
+            core.emit(destination, .remoteHeld)
+            manager.completeConsultation()
+            precondition(core.attendedTransfers.isEmpty)
+            core.emit(destination, .active)
+            manager.completeConsultation()
+            precondition(core.attendedTransfers.first?.0 == caller && core.attendedTransfers.first?.1 == destination)
+            if result != "timeout-with-consult" { core.emit(destination, .ended) }
+            precondition(core.holds == [true] && manager.transferPending, "A pending transfer must not resume early")
+            if result == "failure" {
+                core.onEvent?(.transfer(caller, .failed(403)))
+            } else {
+                for _ in 0..<100 where manager.transferPending { try? await Task.sleep(for: .milliseconds(1)) }
+                precondition(!manager.transferPending && !manager.canTransfer && !manager.canCompleteConsultation)
+                manager.completeConsultation()
+                if result == "timeout-with-consult" {
+                    manager.returnToOriginal()
+                    precondition(core.ended == [destination])
+                    core.emit(destination, .ended)
+                }
+            }
+            precondition(core.holds == [true, false] && !core.ended.contains(caller))
+            core.emit(caller, .active)
+            if result != "failure" {
+                manager.transferDirect("511")
+                precondition(core.directTransfers.isEmpty && core.attendedTransfers.count == 1, "Do not resend an unresolved REFER")
+                core.onEvent?(.transfer(caller, result == "late-success" ? .succeeded : .failed(408)))
+            }
+            if result == "late-success" { precondition(core.ended == [caller]) }
+            else { precondition(manager.canTransfer && !core.ended.contains(caller)) }
+            core.emit(caller, .ended)
+            precondition(!manager.busy)
+        }
+        print("PASS: incoming transfer recovery for failed REFER, lost or late confirmation, closed/open consultation and invalid queries")
+    }
+
+    @MainActor
     static func checkTransfers() async {
         let core = FakeSIPCore(), audio = FakeAudio()
         let manager = CallManager(core: core, audio: audio, diagnostics: Diagnostics())
@@ -141,7 +413,10 @@ struct CallFlowChecks {
 
         manager.dial("500"); await settle()
         let original = manager.call!.id
-        core.emit(original, .active); manager.beginConsultation("510"); core.emit(original, .held)
+        core.emit(original, .active)
+        precondition(!manager.canTransfer(from: first) && manager.canTransfer(from: original),
+                     "A transfer sheet belongs to the call it was opened for")
+        manager.beginConsultation("510"); core.emit(original, .held)
         let consultation = manager.consultation!.id
         core.emit(original, .ended)
         precondition(manager.busy && core.ended.contains(consultation), "No orphaned second call")
@@ -319,6 +594,10 @@ struct CallFlowChecks {
         await checkNativeOutgoing()
         await checkNativeControls()
         await checkTransfers()
+        await checkTransferRecovery()
+        await checkCallFailureMessages()
+        await checkConnectedLine()
+        try await checkCallPull()
         checkForegroundRegistrationRecovery()
         await checkSystemIncomingIntegration()
         let core = FakeSIPCore(), audio = FakeAudio()

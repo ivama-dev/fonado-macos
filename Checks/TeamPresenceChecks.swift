@@ -12,6 +12,30 @@ struct TeamPresenceChecks {
           {"user_id":"paul","state":"busy","call_count":1,"peer_number":"+436761234567","peer_user_id":null,"direction":"incoming"}]}
         """
         let snapshot = try JSONDecoder().decode(TeamPresenceSnapshot.self,from:Data(json.utf8)).validated(for:context)
+        let pullContext = TeamContext(tenantID: "alpha", accountID: "paul", sessionID: UUID())
+        let ownerBusy = json.replacingOccurrences(of: #""self_user_id":"owner""#, with: #""self_user_id":"paul""#)
+        let pullID = String(repeating: "f", count: 32)
+        func pull(_ platform: String, id: String = pullID) throws -> TeamPresenceSnapshot {
+            let raw = String(ownerBusy.dropLast()) + """
+            ,"call_pull":{"call_id":"\(id)","platform":"\(platform)","peer_number":null}}
+            """
+            return try JSONDecoder().decode(TeamPresenceSnapshot.self, from: Data(raw.utf8)).validated(for: pullContext)
+        }
+        precondition(snapshot.availableCallPull(for:context) == nil)
+        for (platform, device) in [("ios","iPhone"), ("android","Android-Gerät"), ("mobile","Smartphone")] {
+            var result = try pull(platform)
+            precondition(result.availableCallPull(for: pullContext)?.deviceName == device)
+            precondition(result.availableCallPull(for: context) == nil)
+            precondition(result.availableCallPull(for: pullContext, at: Date(timeIntervalSince1970: now + 16)) == nil)
+            var idle = snapshot; idle.callPull = result.callPull
+            precondition(idle.availableCallPull(for: context) == nil)
+            result.callPull = nil
+            precondition(result.availableCallPull(for: pullContext) == nil)
+        }
+        for bad in try [pull("macos"), pull("ios", id: "1"), pull("ios", id: pullID.uppercased())] {
+            precondition(bad.availableCallPull(for: pullContext) == nil)
+        }
+        print("PASS: call pull only for a fresh single busy self, supported mobile platform and exact call id")
         precondition(snapshot.presence(for:"paul").label == "Telefoniert")
         precondition(snapshot.presence(for:"paul",at:Date(timeIntervalSince1970:now+16)).state == "unknown")
         precondition(snapshot.presence(for:"absent").state == "unknown")
@@ -23,6 +47,16 @@ struct TeamPresenceChecks {
             catch { }
         }
         let member = TeamMember(id:"paul",name:"Paul",email:"paul@example.invalid",number:"505",personalDeviceCount:1,personalDevices:[])
+        let idle = snapshot.presence(for: "owner")
+        precondition(idle.transferStatus(for: member) == "Frei")
+        precondition(snapshot.presence(for: "paul").transferStatus(for: member) == "Telefoniert")
+        let expired = snapshot.presence(for: "owner", at: Date(timeIntervalSince1970: now + 16))
+        precondition(expired.transferStatus(for: member) == "Telefonstatus unbekannt")
+        var unavailable = member
+        unavailable.availability = PersonalAvailability(state: "do_not_disturb", description: "", workMode: "office",
+                                                       validUntil: now + 10, nextAvailableAt: nil)
+        precondition(idle.transferStatus(for: unavailable) == "Nicht stören")
+        precondition(idle.transferStatus(for: unavailable, at: Date(timeIntervalSince1970: now + 11)) == "Frei")
         let team = TeamSnapshot(schemaVersion:1,tenantID:"alpha",tenantName:"Alpha",revision:1,selfUserID:"owner",members:[member])
         precondition(team.presenceMember(for:member.callContact(tenantID:"alpha")!)?.id == "paul")
         precondition(team.presenceMember(for:member.callContact(tenantID:"beta")!) == nil)

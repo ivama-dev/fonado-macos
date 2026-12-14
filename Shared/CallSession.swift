@@ -24,6 +24,7 @@ struct CallSession: Identifiable, Equatable {
     var original: Contact
     var startedAt = Date()
     var incoming = false
+    var isCallPull = false
     var phase: CallPhase = .connecting
     var isMuted = false
     var isHeld = false
@@ -32,7 +33,9 @@ struct CallSession: Identifiable, Equatable {
     var connectedAt: Date?
     var tones = ""
     var declined = false
-    var displayedContact: Contact { original }
+    // A transfer can change the live peer, never the number dialed or archived.
+    var connectedContact: Contact?
+    var displayedContact: Contact { connectedContact ?? original }
 }
 
 struct RecentCall: Identifiable, Codable {
@@ -65,13 +68,15 @@ struct CloudHistoryPayload: Codable, Sendable {
         guard schema_version == 1, tenant_id == tenant, self_user_id == user, revision >= 0,
               entries.count <= 500, !not_modified || entries.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         var ids = Set<UUID>()
-        return try entries.map { entry in
+        return try entries.compactMap { entry -> RecentCall? in
             guard let id = UUID(uuidString: entry.id), ids.insert(id).inserted,
                   entry.number == "anonymous" || entry.number.range(of: #"^\+?[0-9*#]{1,64}$"#, options: .regularExpression) != nil,
                   entry.started_at > 0, entry.started_at <= Int64(Date().timeIntervalSince1970) + 60,
                   (0...604800).contains(entry.duration_seconds), ["completed","missed","failed"].contains(entry.outcome),
                   entry.outcome != "missed" || entry.incoming,
                   entry.outcome == "completed" || entry.duration_seconds == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            // An internal pull is a continuation, never a redialable destination.
+            guard entry.number != "*89" else { return nil }
             let title = entry.number == "anonymous" ? "Unbekannte Rufnummer" : entry.number
             let detail = entry.outcome == "missed" ? "Verpasst" : entry.outcome == "failed" ? "Fehlgeschlagen" : entry.incoming ? "Eingehend" : "Ausgehend"
             return RecentCall(id: id, contact: Contact(id: entry.id, name: title, role: "Anruf", number: entry.number),

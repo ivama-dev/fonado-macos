@@ -2,6 +2,8 @@
 
 Native SwiftUI/AppKit-App ab macOS 14, Bundle-ID `ai.fonado.macos`, Scheme **FonadoMac**. Kein Catalyst. Dieses Repository enthält die Mac-App samt benötigten gemeinsamen Apple-Dateien, Assets, isolierten Prüfungen und Hersteller-Lizenzen. Ein zweiter iOS-Checkout ist zum Bauen nicht erforderlich.
 
+[Neuerungen, Quellcode und Build der Version 0.2.1 (60)](Quellcode-0.2.1-60.md)
+
 ## Bauen und prüfen
 
 Xcode 27 und Swift auf macOS verwenden. Das bestehende Entwicklungsteam und die HIDAPI-Anbindung bleiben erhalten. Auf einem anderen Mac die eigene passende Signierung einrichten; private Schlüssel und Kontodaten gehören nicht in Git.

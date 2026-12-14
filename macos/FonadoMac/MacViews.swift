@@ -119,6 +119,8 @@ struct MacRootView: View {
             VStack(spacing: 0) {
                 if phone.call != nil && destination != .conversation {
                     MacCallReturnBar { destination = .conversation }
+                } else if phone.call == nil && !customer.accountDeletionPending {
+                    MacCallPullBar()
                 }
                 if customer.accountDeletionPending {
                     MacAccountView()
@@ -413,9 +415,9 @@ struct MacAccountView: View {
                         }
                     }
                     if customer.cloudMemberships.isEmpty {
-                        Text("Noch keine Firma zugeordnet. Verwende dasselbe Konto wie auf deinem iPhone.")
+                        Text("Noch keine Firma zugeordnet. Nimm die Einladung deiner Firma mit der E-Mail-Adresse dieses Kontos an.")
                     }
-                    Text("Für eingehende Anrufe muss Fonado laufen und dein Mac wach sein. Du kannst das Fenster schließen; Fonado bleibt in der Menüleiste geöffnet. Gleichzeitiges Klingeln auf iPhone und Mac ist in dieser Testversion noch nicht verfügbar.")
+                    Text("Für eingehende Anrufe muss Fonado laufen und dein Mac wach sein. Wenn du das Fenster schließt, bleibt Fonado in der Menüleiste aktiv. Im Anrufprofil wählst du, welche Geräte klingeln.")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
                         Button("Status aktualisieren") { Task { await customer.refresh() } }
@@ -423,6 +425,8 @@ struct MacAccountView: View {
                         Link("Kundenbereich öffnen", destination: URL(string: "https://app.fonado.ai/kunden/")!).foregroundStyle(MacStyle.accent)
                     }
                     Button("Abmelden") { Task { await customer.signOut() } }.disabled(phone.busy)
+                    Text("Beim Abmelden wird dieser Mac aus deinem Geräteprofil entfernt. Deine anderen Geräte bleiben angemeldet.")
+                        .font(.callout).foregroundStyle(.secondary)
                     Button("Konto löschen", role: .destructive) { deletionPresented = true }
                         .disabled(phone.busy)
                 }
@@ -1051,6 +1055,31 @@ private struct MacMicrophoneLevelView: View {
     }
 }
 
+/// One deliberate click starts the takeover. No feature code is shown in the dialer.
+private struct MacCallPullBar: View {
+    @EnvironmentObject private var customer: CustomerAccount
+    @EnvironmentObject private var phone: PhoneStore
+
+    var body: some View {
+        if phone.manager.preparingPull {
+            HStack(spacing: 12) {
+                ProgressView().controlSize(.small)
+                Text("Übernahme wird vorbereitet …")
+                Spacer(minLength: 8)
+                Button("Abbrechen") { phone.manager.cancelCallPull() }
+            }.padding(.horizontal, 20).padding(.vertical, 12).background(MacStyle.action.opacity(0.07))
+        } else if let offer = customer.callPullOffer {
+            HStack(spacing: 12) {
+                Label("Gespräch am \(offer.deviceName)", systemImage: "iphone")
+                    .font(.callout.weight(.semibold))
+                Spacer(minLength: 8)
+                Button("Hier übernehmen") { customer.takeCallHere(offer) }
+                    .buttonStyle(MacPrimaryButtonStyle()).fixedSize()
+            }.padding(.horizontal, 20).padding(.vertical, 12).background(MacStyle.action.opacity(0.07))
+        }
+    }
+}
+
 /// Keeps a call reachable while looking up contacts or recent calls.
 private struct MacCallReturnBar: View {
     @EnvironmentObject private var activity: MacCallActivity
@@ -1079,8 +1108,9 @@ private struct MacCallReturnBar: View {
 struct MacCallView: View {
     @EnvironmentObject private var phone: PhoneStore
     @EnvironmentObject private var activity: MacCallActivity
-    @State private var transferNumber = ""
-    @State private var showTransfer = false
+    @EnvironmentObject private var customer: CustomerAccount
+    private struct TransferSource: Identifiable { let id: UUID }
+    @State private var transferSource: TransferSource?
     @State private var showTones = false
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
     var body: some View {
@@ -1136,11 +1166,17 @@ struct MacCallView: View {
                                         controlLabel(call.isHeld ? "Fortsetzen" : "Halten", symbol: call.isHeld ? "play.fill" : "pause.fill")
                                     }.buttonStyle(MacCallControlStyle(selected: call.isHeld))
                                         .disabled(call.phase != .active || call.holdPending || call.isRemoteHeld || phone.manager.consultationPending || phone.manager.transferPending)
-                                    Button { showTransfer.toggle() } label: {
+                                    Button { transferSource = TransferSource(id: original.id) } label: {
                                         controlLabel("Vermitteln", symbol: "arrow.triangle.branch")
-                                    }.buttonStyle(MacCallControlStyle(selected: showTransfer))
+                                    }.buttonStyle(MacCallControlStyle(selected: transferSource != nil))
                                         .disabled(!phone.manager.canTransfer)
-                                        .popover(isPresented: $showTransfer, arrowEdge: .bottom) { MacScaledPresentation { transferPanel } }
+                                        .sheet(item: $transferSource) { source in
+                                            MacScaledPresentation {
+                                                TransferControls(directory: customer.teamDirectory, sourceID: source.id) {
+                                                    transferSource = nil
+                                                }
+                                            }
+                                        }
                                 } else {
                                     Button { phone.manager.returnToOriginal() } label: {
                                         controlLabel("Zurück", symbol: "arrow.uturn.backward")
@@ -1150,7 +1186,7 @@ struct MacCallView: View {
                                     Button { phone.manager.completeConsultation() } label: {
                                         controlLabel("Verbinden", symbol: "arrow.triangle.branch")
                                     }.buttonStyle(MacCallControlStyle())
-                                        .disabled(call.phase != .active || phone.manager.transferPending)
+                                        .disabled(!phone.manager.canCompleteConsultation)
                                 }
                             }
                             if phone.manager.consultationPending {
@@ -1167,7 +1203,8 @@ struct MacCallView: View {
                 }
             }
             .onChange(of: canSendTones(call)) { _, enabled in if !enabled { showTones = false } }
-            .onChange(of: phone.manager.canTransfer) { _, enabled in if !enabled { showTransfer = false } }
+            .onChange(of: phone.manager.canTransfer) { _, enabled in if !enabled { transferSource = nil } }
+            .onChange(of: original.id) { _, _ in transferSource = nil; showTones = false }
         }
     }
     private func controlLabel(_ title: String, symbol: String) -> some View {
@@ -1200,31 +1237,6 @@ struct MacCallView: View {
                 }
             }
         }.padding(18).frame(width: 232)
-    }
-    private var transferPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Gespräch vermitteln").font(.headline)
-            TextField("Nummer oder Nebenstelle", text: $transferNumber)
-                .textFieldStyle(.roundedBorder).controlSize(.large)
-                .onSubmit { beginConsultation() }
-            Button { beginConsultation() } label: {
-                Text("Rückfrage starten").frame(maxWidth: .infinity)
-            }.buttonStyle(MacPrimaryButtonStyle()).controlSize(.large)
-                .disabled(!phone.manager.canTransfer || transferNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button {
-                phone.manager.transferDirect(transferNumber.trimmingCharacters(in: .whitespacesAndNewlines))
-                showTransfer = false
-            } label: {
-                Text("Direkt vermitteln").frame(maxWidth: .infinity)
-            }.controlSize(.large)
-                .disabled(!phone.manager.canTransfer || transferNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }.padding(20).frame(width: 300)
-    }
-    private func beginConsultation() {
-        let number = transferNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard phone.manager.canTransfer, !number.isEmpty else { return }
-        phone.manager.beginConsultation(number)
-        showTransfer = false
     }
 }
 

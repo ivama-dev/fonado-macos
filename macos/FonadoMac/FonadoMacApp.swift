@@ -300,8 +300,9 @@ struct FonadoMacApp: App {
                 if TeamPreview.enabled {
                     MacRootView(isPreview: true, isTeamPreview: true)
                         .safeAreaInset(edge: .bottom) { Text("Vorschau · Beispieldaten").font(.caption).foregroundStyle(.secondary).padding(8) }
-                } else if ProcessInfo.processInfo.arguments.contains("--preview-call-ui") {
+                } else if TeamPreview.callEnabled {
                     MacRootView(isPreview: true)
+                        .task { await delegate.customer.runCallPreviewTeam() }
                         .safeAreaInset(edge: .bottom) {
                             Text("Vorschau · kein echter Anruf").font(.caption).foregroundStyle(.secondary).padding(8)
                         }

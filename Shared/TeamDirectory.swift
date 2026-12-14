@@ -65,6 +65,43 @@ final class TeamDirectory: ObservableObject {
         }
     }
 
+    // A user can browse a different company in Team. Only the phone's company
+    // can supply extension targets for the active call.
+    func transferMembers(matching query: String, tenantID: String?, showOnEmpty: Bool = false) -> [TeamMember] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard showOnEmpty || !terms.isEmpty, let context, context.tenantID == tenantID,
+              let snapshot, snapshot.tenantID == context.tenantID else { return [] }
+        let matches = snapshot.members.filter { member in
+            guard member.id != context.accountID, let number = member.number else { return false }
+            return terms.allSatisfy { term in
+                number.hasPrefix(term) || member.name.localizedStandardContains(term)
+            }
+        }
+        func rank(_ member: TeamMember) -> Int {
+            guard let term = terms.first else { return 0 }
+            if member.number == term { return 0 }
+            if member.number?.hasPrefix(term) == true ||
+                member.name.range(of: term, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil { return 1 }
+            return 2
+        }
+        // Compute the localized prefix match once per person, not per sort comparison.
+        return matches.map { (member: $0, rank: rank($0)) }.sorted {
+            if $0.rank != $1.rank { return $0.rank < $1.rank }
+            let order = $0.member.name.localizedStandardCompare($1.member.name)
+            return order == .orderedSame ? $0.member.id < $1.member.id : order == .orderedAscending
+        }.map(\.member)
+    }
+
+    // Re-check the identity and number on submission. A refresh can remove a
+    // person or reassign their extension while the picker is open.
+    func transferMember(for contact: Contact, tenantID: String?) -> TeamMember? {
+        guard let context, context.tenantID == tenantID, let snapshot,
+              let member = snapshot.presenceMember(for: contact), member.id != context.accountID,
+              member.number == contact.number, member.callContact(tenantID: context.tenantID)?.id == contact.id
+        else { return nil }
+        return member
+    }
+
     func members(matching query: String) -> [TeamMember] {
         (snapshot?.members ?? []).filter { $0.matches(query) }.sorted {
             let order = $0.name.localizedStandardCompare($1.name)

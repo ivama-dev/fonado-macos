@@ -38,7 +38,9 @@ struct SIPTracePacket: Identifiable, Sendable {
     let text: String
 
     static func sanitized(_ raw: String) -> SIPTracePacket? {
-        guard raw.utf8.count <= 65_536 else { return nil }
+        // Drop the entire pull packet before it can enter any diagnostic store.
+        guard raw.utf8.count <= 65_536, !raw.localizedCaseInsensitiveContains("X-Fonado-Pull"),
+              !raw.localizedCaseInsensitiveContains("sip:*89@") else { return nil }
         let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         let methods = ["REGISTER", "INVITE", "ACK", "BYE", "CANCEL", "OPTIONS", "INFO", "UPDATE", "PRACK", "SUBSCRIBE", "NOTIFY", "REFER", "MESSAGE", "PUBLISH"]
         guard let start = lines.firstIndex(where: { line in

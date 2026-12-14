@@ -148,6 +148,9 @@ final class SIPConnectionCoordinator: SIPCore {
     var supportsSIPTracing: Bool { !restarting && adapter?.supportsSIPTracing == true }
     func setSIPTracing(_ enabled: Bool) { tracing = enabled; if !restarting { adapter?.setSIPTracing(enabled && supportsSIPTracing) } }
     func invite(number: String, id: UUID) throws { try ready().invite(number: number, id: id) }
+    func invitePull(_ grant: CallPullGrant, account: SIPAccount, id: UUID) throws {
+        try ready().invitePull(grant, account: account, id: id)
+    }
     func answer(id: UUID) throws { try ready().answer(id: id) }
     func end(id: UUID) throws { try ready().end(id: id) }
     func transfer(id: UUID, number: String) throws {

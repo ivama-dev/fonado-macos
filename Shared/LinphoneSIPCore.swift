@@ -101,6 +101,7 @@ final class LinphoneSIPCore: SIPCore {
     private struct CallTimingState {
         let startedAt: TimeInterval
         var milestones: Set<CallMilestone> = []
+        var assertedLine: SIPConnectedLine?
     }
     private var callTimings: [UUID: CallTimingState] = [:]
     private var outgoingID: UUID?
@@ -374,11 +375,25 @@ final class LinphoneSIPCore: SIPCore {
         account.params = params
     }
 
+    func invitePull(_ grant: CallPullGrant, account expected: SIPAccount, id: UUID) throws {
+        guard calls.isEmpty, account == expected, expected.supportsCallPull,
+              let activeSIPAccount, activeSIPAccount.state == .Ok else { throw CallPullError.unavailable }
+        try invite(number: "*89", id: id, pull: grant)
+    }
     func invite(number: String, id: UUID) throws {
+        try invite(number: number, id: id, pull: nil)
+    }
+    private func invite(number: String, id: UUID, pull: CallPullGrant?) throws {
         guard let core, let account, calls.isEmpty || (calls.count == 1 && calls.values.allSatisfy { $0.state == .Paused }) else { throw PhoneError.message("Bitte das erste Gespräch vollständig halten.") }
         let address = try Factory.Instance.createAddress(addr: "sip:\(account.username)@\(account.effectiveDomain)")
         try address.setUsername(newValue: number)
         let params = try core.createCallParams(call: nil)
+        if let pull {
+            // Call-scoped, never add this to the account, registration or SIP URI.
+            params.account = activeSIPAccount
+            params.addCustomHeader(headerName: "X-Fonado-Pull", headerValue: pull.token)
+            guard params.getCustomHeader(headerName: "X-Fonado-Pull") == pull.token else { throw CallPullError.invalidGrant }
+        }
         params.audioEnabled = true
         params.videoEnabled = false
         core.micEnabled = true
@@ -645,6 +660,21 @@ final class LinphoneSIPCore: SIPCore {
         guard let last = audioTraces.removeValue(forKey: id), !last.lastSummary.isEmpty else { return }
         onEvent?(.callTrace("Audio-Abschluss [\(id.uuidString.prefix(8))], letzter Messstand: \(last.lastSummary)"))
     }
+    private func readConnectedLine(_ call: Call, id: UUID, state: Call.State) {
+        guard state == .Connected || state == .StreamsRunning || state == .UpdatedByRemote || state == .PausedByRemote,
+              let params = call.remoteParams,
+              let line = SIPConnectedLine.parse(params.getCustomHeader(headerName: "P-Asserted-Identity"),
+                  privacy: params.getCustomHeader(headerName: "Privacy"), mask: params.privacy),
+              var timing = callTimings[id], timing.assertedLine != line else { return }
+        // Capture the initial identity as a baseline only. Linphone can handle a
+        // re-INVITE automatically and report only a later StreamsRunning event.
+        let update = state == .UpdatedByRemote || state == .PausedByRemote
+            || (state == .StreamsRunning && timing.milestones.contains(.streamsRunning))
+        timing.assertedLine = line
+        callTimings[id] = timing
+        if update { onEvent?(.connectedLine(id, line)) }
+    }
+
     private func handle(_ call: Call, state: Call.State) {
         let observedAt = ProcessInfo.processInfo.systemUptime
         guard let pointer = call.getCobject else { return }
@@ -664,6 +694,7 @@ final class LinphoneSIPCore: SIPCore {
             callTimings[id] = CallTimingState(startedAt: observedAt)
         }
         guard let id = ids[pointer] else { return }
+        readConnectedLine(call, id: id, state: state)
         if state == .Connected { recordCallMilestone(.connected, id: id, observedAt: observedAt) }
         if state == .StreamsRunning { recordCallMilestone(.streamsRunning, id: id, observedAt: observedAt) }
         let mapped: SIPCallState
@@ -680,8 +711,19 @@ final class LinphoneSIPCore: SIPCore {
         case .Error: mapped = .failed(call.errorInfo?.protocolCode ?? 0)
         default: return
         }
-        let event = SIPCallEvent(id: id, number: call.remoteAddress?.username ?? "Unbekannt",
-            displayName: call.remoteAddress?.displayName ?? "", state: mapped, signalingID: fonadoCallID(call))
+        var number = call.remoteAddress?.username ?? "Unbekannt"
+        var name = call.remoteAddress?.displayName ?? ""
+        if case .incoming = mapped {
+            let params = call.remoteParams
+            if SIPConnectedLine.restricted(privacy: params?.getCustomHeader(headerName: "Privacy") ?? "", mask: params?.privacy ?? 0)
+                || SIPConnectedLine.parse(params?.getCustomHeader(headerName: "P-Asserted-Identity") ?? "") == .hidden
+                || SIPConnectedLine.anonymous(number) || SIPConnectedLine.anonymous(name)
+                || call.remoteAddress?.domain?.lowercased() == "anonymous.invalid" {
+                number = "Anonym"
+                name = "Anonym"
+            }
+        }
+        let event = SIPCallEvent(id: id, number: number, displayName: name, state: mapped, signalingID: fonadoCallID(call))
         // Remove before notifying: the manager may start another call from an end event.
         if state == .End || state == .Error {
             finishAudioTrace(id: id)

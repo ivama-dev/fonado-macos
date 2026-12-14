@@ -84,11 +84,81 @@ struct MediaSnapshot {
     var outputDevice: String = "Nicht verfügbar"
     var jitterLabel: String = "Jitterpuffer"
 }
+/// Deliberately accept only a single numerical SIP identity from this dialog.
+/// A missing/malformed update differs from an explicitly withheld identity.
+enum SIPConnectedLine: Equatable {
+    case hidden
+    case number(String)
+
+    static func restricted(privacy: String, mask: UInt) -> Bool {
+        let header = privacy.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Linphone privacy bits for user, header and network identity.
+        return mask & (1 | 2 | 8) != 0 || (!header.isEmpty && header != "none")
+    }
+
+    static func anonymous(_ value: String) -> Bool {
+        let token = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["anonymous", "anonym", "private", "restricted", "withheld", "unterdrückt",
+                "unbekannt", "unknown", "unavailable"].contains(token)
+    }
+
+    static func validNumber(_ value: String) -> Bool {
+        let digits = value.hasPrefix("+") ? value.dropFirst() : value[...]
+        return (2...32).contains(digits.utf8.count) && digits.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    static func parse(_ header: String, privacy: String = "", mask: UInt = 0) -> Self? {
+        guard !header.isEmpty else { return nil }
+        if restricted(privacy: privacy, mask: mask) { return .hidden }
+        guard header.utf8.count <= 512, header.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        var uri = header.trimmingCharacters(in: .whitespaces)
+        if let start = uri.firstIndex(of: "<") {
+            guard uri.last == ">" else { return nil }
+            let display = uri[..<start].trimmingCharacters(in: .whitespaces)
+            guard !display.contains(","), !display.contains(">") else { return nil }
+            if anonymous(display.trimmingCharacters(in: CharacterSet(charactersIn: "\""))) { return .hidden }
+            uri = String(uri[start...].dropFirst().dropLast())
+        }
+        let parts = uri.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, let scheme = parts[0].firstIndex(of: ":"),
+              ["sip", "sips"].contains(parts[0][..<scheme].lowercased()),
+              parts[1].range(of: #"\A(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?(?:;user=phone)?\z"#,
+                             options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        let user = String(parts[0][parts[0].index(after: scheme)...])
+        if anonymous(user) || parts[1].lowercased().hasPrefix("anonymous.invalid") { return .hidden }
+        return validNumber(user) ? .number(user) : nil
+    }
+}
+
+enum CallPullError: Error { case unavailable, invalidGrant }
+
+/// Short-lived API response. Never put the grant in a Contact, CallSession or log.
+struct CallPullGrant: Decodable {
+    let token: String
+    let peerNumber: String?
+    private let expiresIn: Int
+    enum CodingKeys: String, CodingKey {
+        case token = "pull_token", peerNumber = "peer_number", expiresIn = "expires_in"
+    }
+    func isValid(since requestStart: ContinuousClock.Instant) -> Bool {
+        (1...15).contains(expiresIn) && requestStart.duration(to: .now) < .seconds(expiresIn)
+            && token.range(of: #"\A[0-9a-f]{32}\z"#, options: .regularExpression) != nil
+            && (peerNumber.map(SIPConnectedLine.validNumber) ?? true)
+    }
+}
+
+extension SIPAccount {
+    var supportsCallPull: Bool {
+        transport == .tls && port == 5061 && mediaEncryption == .srtp && !server.isEmpty && server == domain
+    }
+}
+
 enum TransferState { case progressing, succeeded, failed(Int) }
 enum SIPEvent {
     case operationError(String)
     case engineStopped(String)
     case transfer(UUID, TransferState)
+    case connectedLine(UUID, SIPConnectedLine)
     case sipPacket(SIPTracePacket)
     // Application-defined text only; never SDK messages or SIP packet contents.
     case registrationTrace(String)
@@ -115,6 +185,7 @@ protocol SIPCore: AnyObject {
     func register(account: SIPAccount, password: String, turnPassword: String) throws
     func unregister() throws
     func invite(number: String, id: UUID) throws
+    func invitePull(_ grant: CallPullGrant, account: SIPAccount, id: UUID) throws
     func transfer(id: UUID, number: String) throws
     func transfer(id: UUID, destinationID: UUID) throws
     func answer(id: UUID) throws
@@ -148,6 +219,7 @@ extension SIPCore {
     var limitations: [String] { [] }
     var supportsSIPTracing: Bool { false }
     func start() throws {}
+    func invitePull(_ grant: CallPullGrant, account: SIPAccount, id: UUID) throws { throw CallPullError.unavailable }
     func shutdown() async throws { try unregister(); onEvent = nil }
     func reloadAudioDevices() { refreshAudioDevices() }
     func microphoneLevel(id: UUID) -> Float? { nil }

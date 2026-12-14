@@ -4,7 +4,15 @@ import Foundation
 @MainActor
 final class CallManager: ObservableObject {
     @Published private(set) var consultation: CallSession?
-    @Published private(set) var transferPending = false
+    // A REFER can still be accepted after the notification deadline. Let the
+    // user recover the original call without sending a second REFER.
+    private enum TransferPhase: Equatable { case idle, waiting(resumeIfHeld: Bool), unconfirmed }
+    @Published private var transferPhase = TransferPhase.idle
+    private let transferDeadline: Duration
+    var transferPending: Bool {
+        if case .waiting = transferPhase { return true }
+        return false
+    }
     @Published private(set) var consultationPending = false
     private var consultationTarget: Contact?
     private var originalEnded = false
@@ -13,7 +21,15 @@ final class CallManager: ObservableObject {
     private var holdTimeout: Task<Void, Never>?
     private var transferTimeout: Task<Void, Never>?
     var controlledCall: CallSession? { consultation ?? call }
-    var canTransfer: Bool { call?.phase == .active && call?.holdPending == false && call?.isRemoteHeld == false && !transferPending && !consultationPending && consultation == nil }
+    var canTransfer: Bool { call?.phase == .active && call?.holdPending == false && call?.isRemoteHeld == false && transferPhase == .idle && !consultationPending && consultation == nil }
+    // A sheet may still submit its action as a replacement call becomes active.
+    func canTransfer(from callID: UUID) -> Bool { canTransfer && call?.id == callID }
+    var canCompleteConsultation: Bool {
+        guard let original = call, original.phase == .active, original.isHeld,
+              !original.holdPending, let consult = consultation else { return false }
+        return transferPhase == .idle && consult.phase == .active && !consult.isHeld
+            && !consult.isRemoteHeld && !consult.holdPending
+    }
     @Published private(set) var call: CallSession?
     @Published private(set) var registration: RegistrationStatus = .offline
     @Published private(set) var recents: [RecentCall] = []
@@ -28,6 +44,7 @@ final class CallManager: ObservableObject {
     @Published private(set) var preparingCall = false
     @Published private(set) var acceptingCall = false
     var resolveContact: ((String) async -> Contact?)?
+    var resolveConnectedExtension: ((String) -> Contact?)?
     private var lookupTask: Task<Void, Never>?
     private var answerTimeout: Task<Void, Never>?
     var doNotDisturb = false { didSet { if doNotDisturb { incomingCalls?.suppressWaitingCall() } } }
@@ -51,10 +68,15 @@ final class CallManager: ObservableObject {
     private let core: SIPCore
     private let audio: CallAudio
     private var operation: UUID?
+    private static let microphoneHint = "Mikrofonzugriff fehlt. Erlaube Fonado in den Systemeinstellungen unter „Datenschutz & Sicherheit“ den Zugriff auf das Mikrofon."
+    private var pullOperation: UUID?
+    var preparingPull: Bool { preparingCall && operation != nil && operation == pullOperation }
     private var pendingTask: Task<Void, Never>?
     private var endingTimeout: Task<Void, Never>?
 
-    init(core: SIPCore, audio: CallAudio, diagnostics: Diagnostics, history: CallHistoryStore? = nil) {
+    init(core: SIPCore, audio: CallAudio, diagnostics: Diagnostics, history: CallHistoryStore? = nil,
+         transferDeadline: Duration = .seconds(25)) {
+        self.transferDeadline = transferDeadline
         self.core = core; self.audio = audio; self.diagnostics = diagnostics
         self.history = history
         if let history {
@@ -139,6 +161,69 @@ final class CallManager: ObservableObject {
         if !available { registration = .offline }
         else { core.refreshRegistration() }
     }
+    /// Reserve the same outgoing slot as a regular call while requesting the microphone
+    /// and the one-use grant. A local incoming call can preempt either wait.
+    func pullCall(account: SIPAccount, authorize: @escaping @MainActor () async throws -> CallPullGrant) {
+        guard !busy, registration == .registered, account.supportsCallPull else { return }
+        let id = UUID()
+        operation = id
+        pullOperation = id
+        preparingCall = true
+        notice = nil
+        pendingTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if operation == id { operation = nil; preparingCall = false }
+                if pullOperation == id { pullOperation = nil }
+            }
+            let granted = await audio.requestPermission()
+            guard !Task.isCancelled, operation == id else { return }
+            guard granted else {
+                show(Self.microphoneHint)
+                return
+            }
+            var preparingAudio = false
+            do {
+                guard registration == .registered, call == nil else { throw CallPullError.unavailable }
+                let requested = ContinuousClock.now
+                let grant = try await authorize()
+                guard !Task.isCancelled, operation == id else { return }
+                guard registration == .registered, call == nil, grant.isValid(since: requested) else {
+                    throw CallPullError.invalidGrant
+                }
+                let peer: Contact
+                if let number = grant.peerNumber {
+                    let team = number.count <= 6 && !number.hasPrefix("+") ? resolveConnectedExtension?(number) : nil
+                    let name = team?.number == number ? team?.name : nil
+                    peer = Contact(id: number, name: name ?? number,
+                                   role: "Übernommenes Gespräch", number: number)
+                } else {
+                    peer = Contact(id: "anonymous", name: "Anonym", role: "Übernommenes Gespräch", number: "Anonym")
+                }
+                preparingAudio = true
+                try audio.prepare()
+                guard grant.isValid(since: requested) else { throw CallPullError.invalidGrant }
+                call = CallSession(id: id, original: peer, isCallPull: true)
+                operation = nil; preparingCall = false
+                try core.invitePull(grant, account: account, id: id)
+            } catch {
+                guard !Task.isCancelled, operation == id || call?.id == id else { return }
+                if call?.id == id { finish(failed: true) }
+                else if preparingAudio { audio.release() }
+                if case CallPullError.unavailable = error {
+                    show("Das Gespräch ist nicht mehr zur Übernahme verfügbar.")
+                } else {
+                    show("Das Gespräch konnte nicht übernommen werden. Bitte versuche es erneut.")
+                }
+            }
+        }
+    }
+
+    func cancelCallPull() {
+        guard preparingPull, call == nil else { return }
+        endDirect()
+    }
+
     func start(_ contact: Contact) { start(contact, native: outgoingReporter != nil, completion: { _ in }) }
     func startSystemCall(_ contact: Contact, completion: @escaping (Bool) -> Void) {
         guard outgoingReporter != nil else { completion(false); return }
@@ -158,7 +243,7 @@ final class CallManager: ObservableObject {
             let granted = await audio.requestPermission()
             guard !Task.isCancelled, operation == id else { completion(false); return }
             operation = nil; preparingCall = false
-            guard granted else { show("Mikrofonzugriff fehlt. Bitte in den iPhone-Einstellungen für Fonado erlauben."); completion(false); return }
+            guard granted else { show(Self.microphoneHint); completion(false); return }
             guard call == nil, registration == .registered else { completion(false); return }
             do {
                 if native {
@@ -238,7 +323,7 @@ final class CallManager: ObservableObject {
             let granted = await audio.requestPermission()
             guard !Task.isCancelled, operation == id, call?.id == id, call?.phase == .incoming else { completion(false); return }
             operation = nil; preparingCall = false
-            guard granted else { show("Mikrofonzugriff fehlt. Bitte in den iPhone-Einstellungen erlauben."); completion(false); end(); return }
+            guard granted else { show(Self.microphoneHint); completion(false); end(); return }
             diagnostics.record("Annahme: Mikrofon freigegeben.")
             do {
                 try audio.prepare()
@@ -304,7 +389,7 @@ final class CallManager: ObservableObject {
         } else { resumeOriginal() }
     }
     private func resumeOriginal() {
-        guard let original = call, !originalEnded, original.phase == .active, original.isHeld else { return }
+        guard let original = call, !originalEnded, original.phase == .active, original.isHeld, !original.holdPending else { return }
         call?.holdPending = true
         do { try audio.prepare(); try core.setMuted(original.isMuted, id: original.id); try core.setHeld(false, id: original.id) }
         catch { call?.holdPending = false; show(error.localizedDescription) }
@@ -313,41 +398,63 @@ final class CallManager: ObservableObject {
         guard canTransfer, let original = call else { return }
         do {
             let target = try SIPAccount.normalizedNumber(number)
-            transferPending = true; notice = "Vermittlung wird bestätigt …"
+            watchTransfer(original.id, resumeIfHeld: !original.isHeld)
             try core.transfer(id: original.id, number: target)
-            watchTransfer(original.id)
-        } catch { transferPending = false; show(error.localizedDescription) }
+        } catch { recoverTransfer(error.localizedDescription) }
     }
     func completeConsultation() {
-        guard let original = call, original.isHeld, let consult = consultation,
-              consult.phase == .active, !consult.isHeld, !consult.isRemoteHeld, !transferPending else { return }
-        do {
-            transferPending = true; notice = "Vermittlung wird bestätigt …"
-            try core.transfer(id: original.id, destinationID: consult.id)
-            watchTransfer(original.id)
-        } catch { transferPending = false; show(error.localizedDescription) }
+        guard canCompleteConsultation, let original = call, let consult = consultation else { return }
+        watchTransfer(original.id, resumeIfHeld: true)
+        do { try core.transfer(id: original.id, destinationID: consult.id) }
+        catch { recoverTransfer(error.localizedDescription) }
     }
-    private func watchTransfer(_ id: UUID) {
+    private func watchTransfer(_ id: UUID, resumeIfHeld: Bool) {
+        transferPhase = .waiting(resumeIfHeld: resumeIfHeld)
+        notice = "Vermittlung wird bestätigt …"
         transferTimeout?.cancel()
-        transferTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 25_000_000_000)
-            guard !Task.isCancelled, let self, call?.id == id, transferPending else { return }
-            show("Die Anlage hat die Vermittlung noch nicht bestätigt. Du kannst die Gespräche beenden; eine erneute Vermittlung ist währenddessen gesperrt.")
+        transferTimeout = Task { [weak self, transferDeadline] in
+            do { try await Task.sleep(for: transferDeadline) } catch { return }
+            guard !Task.isCancelled, let self, call?.id == id, call?.phase == .active, transferPending else { return }
+            recoverTransfer("Die Anlage hat die Vermittlung noch nicht bestätigt.", overdue: true)
+        }
+    }
+    private func recoverTransfer(_ message: String, overdue: Bool = false) {
+        transferTimeout?.cancel()
+        let resume = transferPhase == .waiting(resumeIfHeld: true)
+        transferPhase = overdue ? .unconfirmed : .idle
+        if consultation != nil {
+            show(message + " Du kannst zum ersten Gespräch zurückkehren.")
+        } else {
+            show(message)
+            // Either the consultation end or the REFER failure may arrive first.
+            if resume { resumeOriginal() }
         }
     }
     private func receiveTransfer(_ id: UUID, state: TransferState) {
-        guard call?.id == id, transferPending else { return }
+        guard call?.id == id, call?.phase == .active, transferPhase != .idle else { return }
         switch state {
         case .progressing: break
         case .failed(let code):
-            transferTimeout?.cancel(); transferPending = false
-            show("Vermittlung fehlgeschlagen (\(code)). Das Gespräch bleibt verfügbar.")
+            recoverTransfer(code > 0 ? "Vermittlung fehlgeschlagen (\(code))." : "Vermittlung fehlgeschlagen.")
         case .succeeded:
             transferTimeout?.cancel()
+            transferPhase = .idle
             show("Vermittlung von der Gegenstelle bestätigt.")
             endDirect()
         }
     }
+    private static func callFailureMessage(_ code: Int, consultation: Bool = false) -> String {
+        switch code {
+        case 486, 600: return "Der Anschluss ist besetzt."
+        case 603: return "Der Anruf wurde abgewiesen."
+        case 0:
+            return consultation ? "Rückfrage fehlgeschlagen." : "Anruf fehlgeschlagen. Bitte Verbindung und SIP-Konfiguration prüfen."
+        default:
+            let action = consultation ? "Rückfrage" : "Anruf"
+            return "\(action) fehlgeschlagen (SIP \(code))."
+        }
+    }
+
     private func receiveConsultation(_ event: SIPCallEvent) {
         guard consultation?.id == event.id else { return }
         if consultation?.phase == .ending {
@@ -366,8 +473,12 @@ final class CallManager: ObservableObject {
             if let consultation { archive(consultation, failed: { if case .failed = event.state { return true }; return false }()) }
             consultation = nil
             if originalEnded { finish(failed: false) }
-            else if !transferPending && call?.phase != .ending { resumeOriginal() }
-            if case .failed = event.state { show("Rückfrage fehlgeschlagen. Das ursprüngliche Gespräch wird fortgesetzt.") }
+            else if !transferPending && call?.phase != .ending {
+                if case .failed(let code) = event.state {
+                    show(Self.callFailureMessage(code, consultation: true) + " Das ursprüngliche Gespräch wird fortgesetzt.")
+                }
+                resumeOriginal()
+            }
         case .incoming: break
         }
     }
@@ -527,6 +638,7 @@ final class CallManager: ObservableObject {
         switch event {
         case .operationError(let message), .engineStopped(let message): show(message); diagnostics.record(message)
         case .transfer(let id, let state): receiveTransfer(id, state: state)
+        case .connectedLine(let id, let line): receiveConnectedLine(id, line: line)
         case .sipPacket(let packet): diagnostics.recordSIP(packet)
         case .registrationTrace(let message): diagnostics.recordRegistration(message)
         case .callTrace(let message): diagnostics.record(message)
@@ -541,6 +653,26 @@ final class CallManager: ObservableObject {
         case .call(let event): receiveCall(event)
         }
     }
+    private func receiveConnectedLine(_ id: UUID, line: SIPConnectedLine) {
+        guard let session = call, session.id == id, session.phase == .active,
+              !session.isHeld, !session.holdPending, consultation == nil,
+              !consultationPending, transferPhase == .idle else { return }
+        let contact: Contact
+        switch line {
+        case .hidden:
+            contact = Contact(id: "anonymous", name: "Anonym", role: "Verbunden", number: "Anonym")
+        case .number(let number):
+            guard SIPConnectedLine.validNumber(number), number != session.displayedContact.number,
+                  !SIPConnectedLine.anonymous(session.displayedContact.number) else { return }
+            // Never use an asserted display name or initiate a remote contact lookup.
+            let team = number.count <= 6 && !number.hasPrefix("+") ? resolveConnectedExtension?(number) : nil
+            let name = team?.number == number ? team?.name : nil
+            contact = Contact(id: number, name: name ?? number, role: "Verbunden", number: number)
+        }
+        lookupTask?.cancel()
+        call?.connectedContact = contact
+    }
+
     private func receiveCall(_ event: SIPCallEvent, systemRouted: Bool = false) {
         if consultation?.id == event.id { receiveConsultation(event); return }
         if !systemRouted, incomingCalls?.receiveSIP(event) == true { return }
@@ -558,8 +690,10 @@ final class CallManager: ObservableObject {
             let contact = Contact(id: event.number, name: event.displayName.isEmpty ? event.number : event.displayName, role: "Eingehend", number: event.number)
             call = CallSession(id: event.id, original: contact, incoming: true, phase: .incoming)
             lookupTask?.cancel()
+            guard !SIPConnectedLine.anonymous(event.number), !SIPConnectedLine.anonymous(event.displayName) else { return }
             lookupTask = Task { [weak self] in
-                guard let self, let found = await resolveContact?(event.number), !Task.isCancelled,
+                guard !Task.isCancelled, let self, call?.id == event.id, call?.connectedContact == nil,
+                      let found = await resolveContact?(event.number), !Task.isCancelled,
                       call?.id == event.id else { return }
                 call?.original = Contact(id: found.id, name: found.name, role: found.role, number: event.number)
             }
@@ -594,10 +728,17 @@ final class CallManager: ObservableObject {
         case .remoteHeld:
             call?.isRemoteHeld = true; call?.holdPending = false
             completeSystemHold(false)
-        case .ended: finish(failed: false)
+        case .ended:
+            let interruptedPull = call?.isCallPull == true && call?.connectedAt == nil && call?.phase != .ending
+            finish(failed: false)
+            if interruptedPull { show("Das Gespräch ist nicht mehr zur Übernahme verfügbar.") }
         case .failed(let code):
+            let failedPull = call?.isCallPull == true && call?.connectedAt == nil
             finish(failed: true)
-            show(code == 0 ? "Anruf fehlgeschlagen. Bitte Verbindung und SIP-Konfiguration prüfen." : "Anruf fehlgeschlagen (SIP \(code)).")
+            if failedPull {
+                let detail = code > 0 ? " (SIP \(code))" : ""
+                show("Das Gespräch konnte nicht übernommen werden" + detail + ".")
+            } else { show(Self.callFailureMessage(code)) }
         }
     }
     private func finish(failed: Bool) {
@@ -615,7 +756,7 @@ final class CallManager: ObservableObject {
             let done = systemStartCompletion; systemStartCompletion = nil; done?(false)
             outgoingReporter?.endOutgoing(id: session.id, failed: failed)
         }
-        originalEnded = false; transferPending = false; consultationPending = false; consultationTarget = nil
+        originalEnded = false; transferPhase = .idle; consultationPending = false; consultationTarget = nil
         resumeWhenHeld = false; holdTimeout?.cancel()
         transferTimeout?.cancel()
         lookupTask?.cancel()
@@ -629,6 +770,7 @@ final class CallManager: ObservableObject {
     }
     private func archive(_ session: CallSession, failed: Bool) {
         if cloudHistoryManaged { onHistoryRefresh?(); return }
+        guard !session.isCallPull else { return } // The original mobile leg owns the history entry.
         let missed = session.incoming && session.connectedAt == nil && !session.declined
         let detail = failed ? "Fehlgeschlagen" : session.declined ? "Abgelehnt" : missed ? "Verpasst" : session.incoming ? "Eingehend" : session.connectedAt == nil ? "Abgebrochen" : "Ausgehend"
         recents.insert(RecentCall(contact: session.original, date: session.startedAt, detail: detail, missed: missed, incoming: session.incoming, duration: session.connectedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0), at: 0)

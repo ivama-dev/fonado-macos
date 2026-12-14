@@ -1,13 +1,88 @@
 """Compile actual account decoding code without SwiftUI macro/plugin execution."""
 from pathlib import Path
-import subprocess
+import subprocess, os
 root=Path(__file__).resolve().parents[1]
 source=(root/'Shared/CustomerAccount.swift').read_text()
 configuration=source[source.index('private struct CustomerConfiguration:'):source.index('struct CloudMembership:')]
 memberships=source[source.index('struct CloudMembership:'):source.index('@MainActor\nfinal class CustomerAccount:')]
+
+# Run the real sign-out logic without a keychain, network or SIP account.
+def fragment(start, end):
+    a=source.index(start)
+    return source[a:source.index(end,a)]
+
+fixture=r'''
+@MainActor private final class LogoutFixture {
+    final class Phone {
+        var busy = false, didForget = false, fail = false
+        func forgetAccount() throws {
+            didForget = true
+            if fail { throw URLError(.cannotWriteToFile) }
+        }
+    }
+    struct Binding { let device_id: String }
+    var rememberedSession: Binding?
+    var phone: Phone? = Phone()
+    var deviceID = UUID().uuidString.lowercased(), token = "fixture"
+    var signedIn = true, accountDeletionPending = false, busy = false, offline = false
+    var requests = 0, message = ""
+    var deviceResult: String?
+    func clearSession() { signedIn = false }
+    func request(_ path: String, body: [String:String]) async throws -> [String:String] {
+        precondition(phone?.didForget == true && signedIn)
+        precondition(path == "logout" && body == ["device_id":deviceID])
+        requests += 1
+        if offline { throw URLError(.notConnectedToInternet) }
+        var reply = ["status":"signed_out"]
+        reply["device"] = deviceResult
+        return reply
+    }
+''' + fragment('    private func perform(', '    func sendCode(') + fragment('    func signOut() async {', '\n    }') + r'''
+    }
+    static func check() async {
+        let c = LogoutFixture()
+        c.phone?.busy = true
+        await c.signOut()
+        precondition(c.signedIn && c.phone?.didForget == false && c.requests == 0)
+        c.phone?.busy = false
+        await c.signOut()
+        await c.signOut()
+        precondition(!c.signedIn && c.requests == 1 && c.message.isEmpty)
+        for (result, hint) in [("removed", ""), ("unverified", "Kundenbereich"), ("pending", "nach Ende des laufenden Gesprächs")] {
+            let client = LogoutFixture()
+            client.deviceResult = result
+            await client.signOut()
+            precondition(!client.signedIn && client.requests == 1)
+            precondition(hint.isEmpty ? client.message.isEmpty : client.message.contains(hint))
+        }
+        let offline = LogoutFixture()
+        offline.offline = true
+        await offline.signOut()
+        precondition(!offline.signedIn && offline.message.contains("nicht bestätigt") && offline.requests == 1)
+        let mismatch = LogoutFixture()
+        mismatch.rememberedSession = Binding(device_id: UUID().uuidString)
+        await mismatch.signOut()
+        precondition(!mismatch.signedIn && mismatch.requests == 0 && !mismatch.message.isEmpty)
+        let missing = LogoutFixture()
+        missing.deviceID = ""
+        await missing.signOut()
+        precondition(missing.requests == 0 && !missing.signedIn)
+        let partial = LogoutFixture()
+        partial.phone?.fail = true
+        partial.deviceResult = "pending"
+        partial.rememberedSession = Binding(device_id: partial.deviceID)
+        await partial.signOut()
+        precondition(!partial.signedIn && partial.requests == 1)
+        precondition(partial.message.contains("Gesprächs") && partial.message.contains("lokalen Telefoniedaten"))
+        print("PASS: logout device results removed, missing, unverified and pending, including simultaneous local cleanup failure")
+        print("PASS: logout stops local SIP first, targets only the current installation, protects calls and reports incomplete cleanup")
+    }
+}
+'''
 checks=r'''
 @main struct ProvisioningChecks {
- static func main() throws {
+ static func main() async throws {
+  await LogoutFixture.check()
   let base: [String: Any] = ["server":"pbx.example.test", "domain":"pbx.example.test", "username":"phone1", "authentication_name":"phone1", "password":"fixture-only", "port":5061, "transport":"TLS", "stun_server":"", "turn_server":"", "turn_username":"", "turn_password":"", "turn_transport":"TCP", "stun_port":3478, "turn_port":443, "ice_enabled":false, "turn_enabled":false, "force_turn":false]
   func decode(_ fields: [String: Any]) throws -> SIPAccount {
    let payload=try JSONSerialization.data(withJSONObject:["revision":1,"configuration":fields])
@@ -37,24 +112,24 @@ checks=r'''
    if let number { fields["extension"] = number }
    return try JSONDecoder().decode(CloudMembership.self,from:JSONSerialization.data(withJSONObject:fields))
   }
-  let first = try membership("systemiq"), second = try membership("ivama",number:"100")
-  let selected = ["account_id":"ivan","tenant_id":"systemiq","endpoint_id":"phone500","extension":"500"]
-  func decision(_ teams:[CloudMembership], selection:[String:String]? = nil, owner:String = "ivan", endpoint:String = "phone500", credentials:Bool = true) -> CloudSetupDecision {
+  let first = try membership("tenant-a"), second = try membership("tenant-b",number:"100")
+  let selected = ["account_id":"fixture-owner","tenant_id":"tenant-a","endpoint_id":"fixture-endpoint","extension":"500"]
+  func decision(_ teams:[CloudMembership], selection:[String:String]? = nil, owner:String = "fixture-owner", endpoint:String = "fixture-endpoint", credentials:Bool = true) -> CloudSetupDecision {
    CloudAutoSetup.decision(teams,accountID:owner,selection:selection,endpoint:endpoint,hasCredentials:credentials)
   }
-  precondition(decision([first]) == .configure("systemiq"))
-  precondition(decision([first],selection:selected) == .keep("systemiq"))
+  precondition(decision([first]) == .configure("tenant-a"))
+  precondition(decision([first],selection:selected) == .keep("tenant-a"))
   precondition(decision([first,second]) == .chooseCompany)
-  precondition(decision([first,second],selection:selected) == .keep("systemiq"))
-  precondition(decision([first,second],selection:selected,owner:"kevin") == .chooseCompany)
-  precondition(decision([first],selection:selected,owner:"kevin") == .configure("systemiq"))
-  precondition(decision([first],selection:selected,endpoint:"old-phone") == .configure("systemiq"))
-  precondition(decision([first],selection:selected,credentials:false) == .configure("systemiq"))
+  precondition(decision([first,second],selection:selected) == .keep("tenant-a"))
+  precondition(decision([first,second],selection:selected,owner:"other-owner") == .chooseCompany)
+  precondition(decision([first],selection:selected,owner:"other-owner") == .configure("tenant-a"))
+  precondition(decision([first],selection:selected,endpoint:"old-phone") == .configure("tenant-a"))
+  precondition(decision([first],selection:selected,credentials:false) == .configure("tenant-a"))
   var legacySelection=selected;legacySelection.removeValue(forKey:"extension")
-  precondition(decision([first],selection:legacySelection) == .configure("systemiq"))
-  let reassigned = try membership("systemiq",number:"510")
-  precondition(decision([reassigned],selection:selected) == .configure("systemiq"))
-  for blocked in [try membership("systemiq",expired:true),try membership("systemiq",number:nil),try membership("systemiq",ready:false)] {
+  precondition(decision([first],selection:legacySelection) == .configure("tenant-a"))
+  let reassigned = try membership("tenant-a",number:"510")
+  precondition(decision([reassigned],selection:selected) == .configure("tenant-a"))
+  for blocked in [try membership("tenant-a",expired:true),try membership("tenant-a",number:nil),try membership("tenant-a",ready:false)] {
    precondition(decision([blocked],selection:selected) == .waiting)
   }
   precondition(decision([]) == .waiting)
@@ -66,7 +141,7 @@ checks=r'''
 # throwing expressions cannot be evaluated by precondition's nonthrowing autoclosure.
 checks=checks.replace('precondition(try decode(base).mediaEncryption == .none)','let legacy = try decode(base); precondition(legacy.mediaEncryption == .none)')
 checks=checks.replace('precondition(try decode(secure).mediaEncryption == .srtp)','let cloudAccount = try decode(secure); precondition(cloudAccount.mediaEncryption == .srtp)')
-build=root/'build/checks';build.mkdir(parents=True,exist_ok=True)
-file=build/'CustomerProvisioningChecks.swift';file.write_text('import Foundation\n'+configuration+memberships+checks)
+build=Path(os.environ.get('FONADO_CHECK_BUILD_DIR',root/'build/checks'));build.mkdir(parents=True,exist_ok=True)
+file=build/'CustomerProvisioningChecks.swift';file.write_text('import Foundation\n'+configuration+memberships+fixture+checks)
 subprocess.run(['swiftc','-parse-as-library','-module-cache-path',str(build/'module-cache'),str(root/'Shared/SIPAccount.swift'),str(file),'-o',str(build/'CustomerProvisioningChecks')],check=True)
 subprocess.run([str(build/'CustomerProvisioningChecks')],check=True)

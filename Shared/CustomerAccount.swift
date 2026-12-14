@@ -266,6 +266,9 @@ final class CustomerAccount: ObservableObject {
     private var cloudEnrollmentInFlight = false
     private var pushToken: Data?
     private let deviceID: String = {
+        #if DEBUG
+        if TeamPreview.callEnabled { return UUID().uuidString.lowercased() }
+        #endif
         let key = "fonado.push.deviceID"
         if let saved = UserDefaults.standard.string(forKey: key), UUID(uuidString: saved) != nil { return saved }
         let created = UUID().uuidString.lowercased()
@@ -303,6 +306,16 @@ final class CustomerAccount: ObservableObject {
         accountLoaded = true
         cloudMemberships = [TeamPreview.membership]
         updateTeamContext()
+    }
+
+    /// Keep synthetic status fresh with no real account, polling or contact lookup.
+    func runCallPreviewTeam() async {
+        guard TeamPreview.callEnabled, let teamPreviewSnapshot else { return }
+        await teamDirectory.refresh { teamPreviewSnapshot }
+        while !Task.isCancelled {
+            teamPresence = TeamPreview.presence
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+        }
     }
     #endif
     init() {
@@ -448,11 +461,15 @@ final class CustomerAccount: ObservableObject {
         try await requestData(path, bodyData: body.map { try JSONEncoder().encode($0) })
     }
     private func requestData<T: Decodable>(_ path: String, bodyData: Data? = nil, cloud: Bool = false, retry: Bool = true) async throws -> T {
+        #if DEBUG
+        if TeamPreview.callEnabled, teamPreviewSnapshot != nil { throw CancellationError() }
+        #endif
         guard !accountDeletionPending else {
             throw PhoneError.message("Bitte zuerst den Eingang deiner Löschanfrage prüfen.")
         }
         let base = cloud ? URL(string: "https://api.fonado.ai/v1/cloud/")! : endpoint
         var request = URLRequest(url: base.appendingPathComponent(path))
+        if cloud && path == "call-pull" { request.timeoutInterval = 10 }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let bodyData {
@@ -475,6 +492,10 @@ final class CustomerAccount: ObservableObject {
                 }
                 clearSession(); try? phone?.unregister()
             }
+            if cloud && path == "call-pull" {
+                if http.statusCode == 409 { throw CallPullError.unavailable }
+                throw CallPullError.invalidGrant
+            }
             let text = (try? JSONDecoder().decode(Failure.self, from: data).error) ?? "Kontodienst vorübergehend nicht erreichbar."
             if cloud && path == "favorites" && http.statusCode == 409 { throw FavoriteError.serverConflict }
             if cloud && path == "addressbook/lookup" && http.statusCode == 429 {
@@ -488,6 +509,9 @@ final class CustomerAccount: ObservableObject {
         return try JSONDecoder().decode(T.self, from: data)
     }
     private func perform(_ work: () async throws -> Void) async {
+        #if DEBUG
+        if TeamPreview.callEnabled, teamPreviewSnapshot != nil { return }
+        #endif
         guard !busy else { return }
         busy = true; message = ""
         defer { busy = false }
@@ -619,7 +643,7 @@ final class CustomerAccount: ObservableObject {
                   cloudSelection?["tenant_id"] == tenant, cloudSelection?["endpoint_id"] == endpoint,
                   phone.account.username == endpoint else { return }
             try phone.enableCloudPush(tenantID: tenant, deviceID: deviceID, endpointID: endpoint)
-            pushStatus = result.enabled ? "Cloud-Push angemeldet · Erreichbarkeit im Pilot testen" : "Cloud-Push vorbereitet · Versand noch nicht aktiv"
+            pushStatus = result.enabled ? "Für Hintergrundanrufe angemeldet" : "Cloud-Push vorbereitet · Versand noch nicht aktiv"
         } catch {
             guard signedIn, token == enrollmentLogin else { return }
             pushStatus = "Cloud-Push noch nicht bereit: \(error.localizedDescription)"
@@ -635,6 +659,11 @@ final class CustomerAccount: ObservableObject {
         UserDefaults.standard.dictionary(forKey: cloudSelectionKey) as? [String: String]
     }
     var activeCloudMembership: CloudMembership? {
+        #if DEBUG
+        if TeamPreview.callEnabled, let teamPreviewSnapshot, signedIn {
+            return cloudMemberships.first { $0.id == teamPreviewSnapshot.tenantID }
+        }
+        #endif
         guard let phone, signedIn else { return nil }
         return cloudMemberships.first { isCloudConfigured($0, phone: phone) }
     }
@@ -758,6 +787,46 @@ final class CustomerAccount: ObservableObject {
         presenceGeneration = UUID(); presenceExpiry?.cancel(); presenceExpiry = nil
         teamPresence = nil; presenceContactNames = [:]
         presenceContactsLoaded = false; presenceContacts.clear()
+    }
+
+    private func pullAccount(for context: TeamContext) -> SIPAccount? {
+        guard signedIn, !token.isEmpty, accountLoaded, !needsPasswordSetup, !accountDeletionPending,
+              presenceForeground, configuringTenantID == nil, teamContext == context,
+              accountID == context.accountID, let membership = activeCloudMembership,
+              membership.id == context.tenantID, !membership.trial.expired,
+              membership.trial.telephony_status == "internal_ready", let phone,
+              !phone.connectionRestarting, phone.registration == .registered, phone.call == nil,
+              phone.account.supportsCallPull else { return nil }
+        return phone.account
+    }
+
+    var callPullOffer: CallPullOffer? {
+        guard let context = teamContext, phone?.busy == false, pullAccount(for: context) != nil else { return nil }
+        return teamPresence?.availableCallPull(for: context)
+    }
+
+    func takeCallHere(_ offer: CallPullOffer) {
+        guard let phone, let context = teamContext, callPullOffer == offer,
+              let account = pullAccount(for: context) else { return }
+        let generation = presenceGeneration
+        phone.manager.pullCall(account: account) { [weak self] in
+            guard let self, !Task.isCancelled, self.presenceGeneration == generation,
+                  self.pullAccount(for: context) == account,
+                  self.teamPresence?.availableCallPull(for: context) == offer else { throw CallPullError.unavailable }
+            let body = try JSONEncoder().encode(["tenant_id": context.tenantID, "device_id": self.deviceID,
+                                                 "call_id": offer.callID])
+            // The grant may already have removed this offer from the next presence poll.
+            // Recheck identity and endpoint on return, never require a second offer.
+            defer {
+                if self.presenceGeneration == generation, self.teamPresence?.callPull == offer {
+                    self.teamPresence?.callPull = nil
+                }
+            }
+            let grant: CallPullGrant = try await self.requestData("call-pull", bodyData: body, cloud: true)
+            guard !Task.isCancelled, self.presenceGeneration == generation,
+                  self.pullAccount(for: context) == account else { throw CallPullError.unavailable }
+            return grant
+        }
     }
 
     func telephonePresence(for userID: String) -> CallPresence {
@@ -1148,8 +1217,32 @@ final class CustomerAccount: ObservableObject {
     }
     func signOut() async {
         await perform {
-            defer { try? phone?.unregister(); clearSession() }
-            let _: [String: String] = try await request("logout", body: ["device_id": deviceID])
+            guard signedIn, !accountDeletionPending else { return }
+            guard phone?.busy != true else { throw PhoneError.message("Bitte zuerst das Gespräch beenden.") }
+            // Only explicit sign-out retires a device. Stop SIP, push and automatic
+            // reconnect before the server revokes this installation's credentials.
+            defer { clearSession() }
+            var localCleanupFailed = false
+            do { try phone?.forgetAccount() } catch { localCleanupFailed = true }
+            do {
+                guard !token.isEmpty, UUID(uuidString: deviceID) != nil,
+                      rememberedSession.map({ $0.device_id == deviceID }) ?? true else {
+                    throw CancellationError()
+                }
+                let reply: [String: String] = try await request("logout", body: ["device_id": deviceID])
+                switch reply["device"] {
+                case "unverified":
+                    message = "Abgemeldet. Dieses Gerät konnte nicht eindeutig zugeordnet werden. Bitte prüfe deine Geräte im Kundenbereich."
+                case "pending":
+                    message = "Abgemeldet. Dieses Gerät wird nach Ende des laufenden Gesprächs aus deinem Profil entfernt."
+                default: break // Removed, or a server without a device result.
+                }
+            } catch {
+                throw PhoneError.message("Lokal abgemeldet. Die Entfernung dieses Geräts wurde nicht bestätigt. Bitte prüfe deine Geräte im Kundenbereich.")
+            }
+            if localCleanupFailed {
+                message += (message.isEmpty ? "Abgemeldet. " : " ") + "Die lokalen Telefoniedaten konnten nicht vollständig bereinigt werden."
+            }
         }
     }
     private func suspendForAccountDeletion() {

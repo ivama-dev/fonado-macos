@@ -96,6 +96,27 @@ enum TeamDirectoryError: LocalizedError {
     var errorDescription: String? { "Das Team konnte nicht sicher geladen werden. Bitte erneut aktualisieren." }
 }
 
+/// An offer identifies one mobile call. It never contains a dial target or a grant.
+struct CallPullOffer: Decodable, Equatable, Sendable {
+    let callID, platform: String
+    let peerNumber: String?
+    enum CodingKeys: String, CodingKey {
+        case callID = "call_id", platform, peerNumber = "peer_number"
+    }
+    var deviceName: String {
+        switch platform {
+        case "ios": "iPhone"
+        case "android": "Android-Gerät"
+        default: "Smartphone"
+        }
+    }
+    var valid: Bool {
+        ["ios", "android", "mobile"].contains(platform)
+            && callID.range(of: #"\A[0-9a-f]{32}\z"#, options: .regularExpression) != nil
+            && (peerNumber.map(CallPresence.validNumber) ?? true)
+    }
+}
+
 /// Telephone activity comes from the PBX, independently of a personal status.
 struct TeamPresenceSnapshot: Decodable, Equatable, Sendable {
     let schemaVersion: Int
@@ -104,8 +125,9 @@ struct TeamPresenceSnapshot: Decodable, Equatable, Sendable {
     let observedAt, expiresAt: Double?
     let members: [CallPresence]
     var teamRevision: Int? = nil
+    var callPull: CallPullOffer? = nil
     enum CodingKeys: String, CodingKey {
-        case members
+        case members, callPull = "call_pull"
         case teamRevision = "team_revision"
         case schemaVersion = "schema_version", tenantID = "tenant_id", selfUserID = "self_user_id"
         case collectorAvailable = "collector_available", observedAt = "observed_at", expiresAt = "expires_at"
@@ -125,6 +147,12 @@ struct TeamPresenceSnapshot: Decodable, Equatable, Sendable {
             throw TeamDirectoryError.invalidResponse
         }
         return self
+    }
+    func availableCallPull(for context: TeamContext, at date: Date = Date()) -> CallPullOffer? {
+        guard tenantID == context.tenantID, selfUserID == context.accountID,
+              let offer = callPull, offer.valid, let observedAt, observedAt <= date.timeIntervalSince1970 + 5 else { return nil }
+        let own = presence(for: selfUserID, at: date)
+        return own.state == "busy" && own.callCount == 1 ? offer : nil
     }
     func presence(for userID: String, at date: Date = Date()) -> CallPresence {
         guard collectorAvailable, let expiresAt, date.timeIntervalSince1970 < expiresAt else { return .unknown(userID) }
@@ -155,6 +183,15 @@ struct CallPresence: Decodable, Equatable, Sendable {
         let digits = number.hasPrefix("+") ? number.dropFirst() : Substring(number)
         return (2...32).contains(digits.count) && digits.utf8.allSatisfy({ (48...57).contains($0) })
     }
+    /// An idle line alone cannot make a colleague who is away or in DND available.
+    func transferStatus(for member: TeamMember, at date: Date = Date()) -> String {
+        if let status = member.availability, status.state != "available",
+           status.validUntil.map({ $0 > date.timeIntervalSince1970 }) ?? true {
+            return state == "idle" ? status.label : label + " · " + status.label
+        }
+        return label
+    }
+
     var label: String {
         switch state {
         case "idle": "Frei"

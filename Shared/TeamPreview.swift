@@ -4,6 +4,16 @@ import Foundation
 /// Explicit, isolated UI preview. No account restore, network, microphone or persisted contacts.
 enum TeamPreview {
     static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("--preview-team-ui") || Bundle.main.object(forInfoDictionaryKey: "FonadoTeamPreview") as? Bool == true }
+    static let callEnabled = !enabled && ProcessInfo.processInfo.arguments.contains("--preview-call-ui")
+    // Only the simulated call adds these extensions. Searching for “D” also
+    // exercises the scrollable list without changing the existing team fixture.
+    private static let callMembers: [TeamMember] = [
+        ("David Berger", "510"), ("Daria Kern", "511"), ("Daniel Wolf", "512"),
+        ("Diana Sommer", "513"), ("Dora Winter", "514"), ("Doris Mayer", "515")
+    ].map { name, number in
+        TeamMember(id: "preview-" + number, name: name, email: number + "@example.invalid", number: number,
+                   personalDeviceCount: 1, personalDevices: [])
+    }
     static let snapshot = TeamSnapshot(schemaVersion: 1, tenantID: "preview-company", tenantName: "Beispiel GmbH",
         revision: 1, selfUserID: "preview-self", members: [
             TeamMember(id: "preview-self", name: "Alex Berger", email: "alex@example.invalid", number: "100",
@@ -15,7 +25,7 @@ enum TeamPreview {
                 personalDeviceCount: 1, personalDevices: []),
             TeamMember(id: "preview-no-number", name: "Samira Huber", email: "samira@example.invalid", number: nil,
                 personalDeviceCount: 0, personalDevices: [])
-        ])
+        ] + (callEnabled ? callMembers : []))
     static var membership: CloudMembership {
         CloudMembership(id: snapshot.tenantID, name: snapshot.tenantName, role: "member", number: "100",
             trial: .init(expires_at: nil, expired: false, telephony_status: "internal_ready"), addressbook: nil)

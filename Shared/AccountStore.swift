@@ -41,6 +41,6 @@ final class AccountStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw keychainError(status) }
     }
     private func keychainError(_ status: OSStatus) -> PhoneError {
-        .message("Schlüsselbund nicht verfügbar (\(status)). Bitte das iPhone entsperren und erneut versuchen.")
+        .message("Schlüsselbund nicht verfügbar (\(status)). Bitte den Schlüsselbund entsperren und erneut versuchen.")
     }
 }

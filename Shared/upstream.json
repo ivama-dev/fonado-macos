@@ -90,12 +90,12 @@
     {
       "source": "ios/FonadoAI/TeamDirectory.swift",
       "destination": "Shared/TeamDirectory.swift",
-      "sha256": "0c3402ce6c5c1b2ba8970a2c9e2689a95d947200e87510ad95298a1e2d567025"
+      "sha256": "17445f20d64d0981b36282d078ab907a8d62f407af0a86ce588b4d3e764321bf"
     },
     {
       "source": "ios/FonadoAI/TeamMember.swift",
       "destination": "Shared/TeamMember.swift",
-      "sha256": "c9f59463e953084056e0e130e427da44c513d0aed3866e45bbae136c5a7e55c4"
+      "sha256": "90c45fe62b020b3ebfed17afc1c8316d1683e936c6368b9e6e811deb872e63be"
     },
     {
       "source": "ios/FonadoAI/TeamPreview.swift",
@@ -105,7 +105,7 @@
     {
       "source": "ios/FonadoAI/TeamView.swift",
       "destination": "Shared/TeamView.swift",
-      "sha256": "8031ef68d60e1d784eef6d015c1e57e178983d9b971666b2f5d8bdf2659dba23"
+      "sha256": "be0804e8825ad74cfcd98d6a3af6e3b32b9d60be3fb4c49457e62a60f751971c"
     },
     {
       "source": "ios/FonadoAI/FavoriteGroups.swift",

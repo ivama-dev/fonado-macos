@@ -47,6 +47,44 @@ struct TeamDirectoryChecks {
         precondition(directory.members(matching: "101").map(\.id) == ["anna"])
         precondition(!directory.isLoading && directory.errorMessage == nil)
 
+        let david = TeamMember(id: "d", name: "Dávid Berger", email: "d@example.at", number: "510", personalDeviceCount: 1, personalDevices: [])
+        let selfMember = TeamMember(id: "owner", name: "David Owner", email: "o@example.at", number: "511", personalDeviceCount: 1, personalDevices: [])
+        let noNumber = TeamMember(id: "n", name: "David Other", email: "n@example.at", number: nil, personalDeviceCount: 0, personalDevices: [])
+        let team = TeamSnapshot(schemaVersion: 1, tenantID: "alpha", tenantName: "Alpha", revision: 4, selfUserID: "owner",
+                                members: [selfMember, noNumber, david, anna])
+        await directory.refresh { team }
+        for query in ["dav", "DÁV", "51", "berg 510", "  David  "] {
+            precondition(directory.transferMembers(matching: query, tenantID: "alpha") == [david])
+        }
+        precondition(directory.transferMembers(matching: "dav", tenantID: "beta").isEmpty)
+        precondition(directory.transferMembers(matching: "", tenantID: "alpha").isEmpty)
+        let available = directory.transferMembers(matching: "  ", tenantID: "alpha", showOnEmpty: true)
+        precondition(available.map(\.id) == [anna.id, david.id])
+        precondition(directory.transferMembers(matching: "", tenantID: nil, showOnEmpty: true).isEmpty)
+        precondition(directory.transferMembers(matching: "", tenantID: "beta", showOnEmpty: true).isEmpty)
+        precondition(directory.transferMembers(matching: "Dav", tenantID: "alpha", showOnEmpty: true) == [david])
+        precondition(directory.transferMembers(matching: "999", tenantID: "alpha", showOnEmpty: true).isEmpty)
+        print("PASS: transfer picker lists only other team extensions, filters dav, and protects active company")
+        let selected = david.callContact(tenantID: "alpha")!
+        precondition(directory.transferMember(for: selected, tenantID: "alpha") == david)
+        precondition(directory.transferMember(for: selected, tenantID: "beta") == nil)
+        precondition(directory.transferMember(for: selfMember.callContact(tenantID: "alpha")!, tenantID: "alpha") == nil)
+        let stale = Contact(id: selected.id, name: selected.name, role: selected.role, number: "512")
+        precondition(directory.transferMember(for: stale, tenantID: "alpha") == nil)
+        let replacement = TeamMember(id: "new", name: "Anna David", email: "other@example.invalid",
+                                     number: "510", personalDeviceCount: 0, personalDevices: [])
+        let similar = TeamMember(id: "similar", name: "David Mayer", email: "similar@example.invalid",
+                                 number: "5100", personalDeviceCount: 0, personalDevices: [])
+        let updated = TeamSnapshot(schemaVersion: 1, tenantID: "alpha", tenantName: "Alpha", revision: 5,
+                                   selfUserID: "owner", members: [selfMember, replacement, similar])
+        await directory.refresh { updated }
+        precondition(directory.transferMembers(matching: "dav", tenantID: "alpha") == [similar, replacement])
+        precondition(directory.transferMembers(matching: "510", tenantID: "alpha") == [replacement, similar])
+        precondition(directory.transferMember(for: selected, tenantID: "alpha") == nil,
+                     "Reassigning an extension must invalidate the old selection")
+        await directory.refresh { snapshot }
+        precondition(directory.transferMember(for: selected, tenantID: "alpha") == nil)
+
         // A different tenant/login invalidates rows synchronously, including delayed old responses.
         var reply: CheckedContinuation<TeamSnapshot, Error>?
         let oldRequest = Task { @MainActor in
