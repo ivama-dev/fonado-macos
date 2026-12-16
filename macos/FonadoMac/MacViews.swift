@@ -294,155 +294,318 @@ struct MacRootView: View {
 struct MacAccountView: View {
     @EnvironmentObject private var phone: PhoneStore
     @EnvironmentObject private var customer: CustomerAccount
+    @EnvironmentObject private var navigation: MacWindowNavigation
     @State private var usePassword = false
     @State private var deletionPresented = false
+
+    private var requiresSetup: Bool {
+        !customer.passwordManaged && (!customer.rememberedDevice || customer.needsPasswordSetup)
+    }
+
+    private var memberships: [CloudMembership] {
+        let firms = customer.cloudMemberships
+        guard firms.count > 1, let active = customer.activeCloudMembership else { return firms }
+        return [active] + firms.filter { $0.id != active.id }
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 20) {
                 if phone.connectionRestarting || phone.connectionFailure != nil {
                     GroupBox {
                         SIPConnectionStatusView(showsSDKDetails: false)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                Text(customer.accountDeletionPending || customer.accountDeletionReceipt != nil ? "Deine Kontolöschung" : customer.signedIn ? "Dein Fonado-Konto" : "Willkommen auf deinem Mac")
-                    .font(.largeTitle.bold())
-                if customer.accountDeletionPending || customer.signedIn {
-                    Text(customer.email).foregroundStyle(.secondary)
-                } else if customer.accountDeletionReceipt == nil {
+                if customer.accountDeletionPending || customer.accountDeletionReceipt != nil {
+                    deletionStatus
+                    feedback
+                    privacyLink
+                } else if customer.signedIn {
+                    profile
+                    if requiresSetup { deviceSetup }
+                    feedback
+                    companySection
+                    availabilitySection
+                    accountActions
+                } else {
+                    Text("Willkommen auf deinem Mac").font(.largeTitle.bold())
                     Text("Melde dich an. Deine Firma und Nebenstelle werden automatisch eingerichtet.")
                         .foregroundStyle(.secondary)
+                    signIn
+                    feedback
+                    privacyLink
                 }
-                if let receipt = customer.accountDeletionReceipt {
-                    MacAccountDeletionReceiptView(receipt: receipt)
-                    if !customer.accountDeletionPending {
-                        Button("Bestätigung schließen") { customer.dismissAccountDeletionReceipt() }
-                    }
+                VStack(spacing: 2) {
+                    FonadoLogoView(width: 92)
+                    Text(MacAppVersion.current.map { "Version \($0) · Cloud-Telefonie" } ?? "Cloud-Telefonie")
+                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                if customer.accountDeletionPending {
-                    GroupBox("Löschanfrage bestätigen") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(customer.accountDeletionReceipt == nil
-                                 ? "Deine Anfrage wurde noch nicht eindeutig bestätigt. Prüfe den Eingang erneut. Dabei wird dieselbe Anfrage verwendet."
-                                 : "Die Anfrage ist eingegangen. Die lokale Bereinigung muss noch abgeschlossen werden.")
-                            Button("Erneut versuchen") { Task { await customer.requestAccountDeletion(confirmation: "") } }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    }
-                } else if !customer.signedIn && customer.accountDeletionReceipt == nil {
-                    VStack(alignment: .leading, spacing: 14) {
-                        TextField("E-Mail-Adresse", text: $customer.email).textContentType(.emailAddress)
-                        Picker("Anmelden mit", selection: $usePassword) {
-                            Text("Passwort").tag(true)
-                            Text("E-Mail-Code").tag(false)
-                        }.pickerStyle(.segmented)
-                        if usePassword {
-                            SecureField("Passwort", text: $customer.password)
-                                .onSubmit { login() }
-                            Button("Anmelden", action: login)
-                                .buttonStyle(MacPrimaryButtonStyle())
-                                .disabled(customer.email.isEmpty || customer.password.isEmpty)
-                        } else if customer.challenge.isEmpty {
-                            Button("Anmeldecode senden") { Task { await customer.sendCode() } }
-                                .disabled(customer.email.isEmpty)
-                        } else {
-                            TextField("Sechsstelliger Code", text: $customer.code)
-                                .onSubmit { Task { await customer.verify() } }
-                            Button("Code bestätigen") { Task { await customer.verify() } }
-                                .buttonStyle(MacPrimaryButtonStyle()).disabled(customer.code.count != 6)
-                            Button("Neuen Code senden") { Task { await customer.sendCode() } }
-                        }
-                    }.textFieldStyle(.roundedBorder).controlSize(.large).frame(maxWidth: 380)
-                } else if customer.signedIn {
-                    if !customer.passwordManaged && (!customer.rememberedDevice || customer.needsPasswordSetup) {
-                        GroupBox {
-                            VStack(alignment: .leading, spacing: 14) {
-                                if !customer.rememberedDevice || !customer.challenge.isEmpty {
-                                    Text("Diesen Mac merken").font(.title2.bold())
-                                    Text("Bestätige diesen Mac einmal mit dem E-Mail-Code. Danach bleibt Fonado hier automatisch angemeldet.")
-                                    if customer.challenge.isEmpty {
-                                        Button("E-Mail-Code senden") { Task { await customer.sendCode() } }
-                                    } else {
-                                        TextField("Sechsstelliger Code", text: $customer.code).textContentType(.oneTimeCode)
-                                        Button("Mac bestätigen") { Task { await customer.verify() } }
-                                            .buttonStyle(MacPrimaryButtonStyle()).disabled(customer.code.count != 6)
-                                    }
-                                } else if customer.needsPasswordSetup {
-                                    Text("Dein Kennwort festlegen").font(.title2.bold())
-                                    Text("Mindestens 15 Zeichen. Verwende eine längere Wortfolge oder einen Passwortmanager.")
-                                    SecureField("Neues Kennwort", text: $customer.password).textContentType(.newPassword)
-                                    SecureField("Kennwort wiederholen", text: $customer.passwordConfirmation).textContentType(.newPassword)
-                                        .onSubmit { Task { await customer.setOwnPassword() } }
-                                    Button("Kennwort speichern") { Task { await customer.setOwnPassword() } }
-                                        .buttonStyle(MacPrimaryButtonStyle())
-                                        .disabled(customer.password.count < 15 || customer.password != customer.passwordConfirmation)
-                                    Button("E-Mail erneut bestätigen") { Task { await customer.sendCode() } }
-                                }
-                            }.textFieldStyle(.roundedBorder).frame(maxWidth: 400, alignment: .leading).padding(8)
-                        }
-                    } else if customer.rememberedDevice {
-                        Label("Dieser Mac bleibt angemeldet", systemImage: "checkmark.shield")
-                    }
-                    ProfilePortrait(thumbnail: customer.pictureThumbnail, initials: String(customer.email.prefix(1)).uppercased(), size: 64)
-                    ForEach(customer.cloudMemberships) { membership in
-                        GroupBox {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(membership.name).font(.headline)
-                                Text(membership.number.map { "Nebenstelle \($0)" } ?? "Noch keine Nebenstelle zugewiesen")
-                                if customer.configuringTenantID == membership.id {
-                                    ProgressView("Nebenstelle wird eingerichtet …")
-                                } else if customer.isCloudConfigured(membership, phone: phone) {
-                                    Text(phone.registration.label).foregroundStyle(.secondary)
-                                    if phone.registration != .registered {
-                                        Button("Erneut verbinden") {
-                                            Task {
-                                                do {
-                                                    try await phone.prepareExplicitCloudReconnect()
-                                                    try phone.reregisterSavedAccount()
-                                                } catch { phone.manager.show(error.localizedDescription) }
-                                            }
-                                        }.disabled(phone.busy)
-                                    }
-                                } else if membership.trial.expired {
-                                    Text("Die Testzeit ist beendet.")
-                                } else if membership.number == nil || membership.trial.telephony_status != "internal_ready" {
-                                    Text("Deine Telefonie wird noch vorbereitet.")
-                                } else {
-                                    Button("Mit dieser Firma telefonieren") {
-                                        Task { await customer.applyCloud(membership, to: phone) }
-                                    }.disabled(phone.busy)
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                        }
-                    }
-                    if customer.cloudMemberships.isEmpty {
-                        Text("Noch keine Firma zugeordnet. Nimm die Einladung deiner Firma mit der E-Mail-Adresse dieses Kontos an.")
-                    }
-                    Text("Für eingehende Anrufe muss Fonado laufen und dein Mac wach sein. Wenn du das Fenster schließt, bleibt Fonado in der Menüleiste aktiv. Im Anrufprofil wählst du, welche Geräte klingeln.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Status aktualisieren") { Task { await customer.refresh() } }
-                        Link("Profilbild ändern", destination: URL(string: "https://app.fonado.ai/kunden/?section=profile")!).foregroundStyle(MacStyle.accent)
-                        Link("Kundenbereich öffnen", destination: URL(string: "https://app.fonado.ai/kunden/")!).foregroundStyle(MacStyle.accent)
-                    }
-                    Button("Abmelden") { Task { await customer.signOut() } }.disabled(phone.busy)
-                    Text("Beim Abmelden wird dieser Mac aus deinem Geräteprofil entfernt. Deine anderen Geräte bleiben angemeldet.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("Konto löschen", role: .destructive) { deletionPresented = true }
-                        .disabled(phone.busy)
-                }
-                Link("Datenschutzerklärung", destination: URL(string: "https://fonado.ai/datenschutz/")!)
-                    .foregroundStyle(MacStyle.accent)
-                if customer.busy { ProgressView("Bitte warten …") }
-                if !customer.message.isEmpty { Text(customer.message).textSelection(.enabled) }
-                if !customer.cloudMessage.isEmpty { Text(customer.cloudMessage).foregroundStyle(.secondary) }
-            }.frame(maxWidth: 580, alignment: .leading).padding(36).frame(maxWidth: .infinity, alignment: .leading)
-        }.disabled(customer.busy)
+                .frame(maxWidth: .infinity).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: 680, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        .disabled(customer.busy)
         .sheet(isPresented: $deletionPresented) {
             MacScaledPresentation { MacAccountDeletionView() }
         }
         .onDisappear { customer.password = ""; customer.passwordConfirmation = "" }
     }
+
+    private var profile: some View {
+        HStack(spacing: 16) {
+            if customer.email.isEmpty {
+                Image(systemName: "person.crop.circle").font(.largeTitle).accessibilityHidden(true)
+            } else {
+                ProfilePortrait(thumbnail: customer.pictureThumbnail,
+                                initials: String(customer.email.prefix(1)).uppercased(), size: 56)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                let email = customer.email.isEmpty ? "Dein Fonado-Konto" : customer.email
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: email).font(.title2.bold()).fixedSize()
+                    Text(verbatim: email).font(.headline).fixedSize(horizontal: false, vertical: true)
+                }
+                .textSelection(.enabled)
+                if customer.rememberedDevice && !requiresSetup {
+                    Label("Dieser Mac bleibt angemeldet", systemImage: "checkmark.shield")
+                        .foregroundStyle(.secondary)
+                }
+                Link("Profilbild ändern ↗", destination: URL(string: "https://app.fonado.ai/kunden/?section=profile")!)
+                    .foregroundStyle(MacStyle.contactLink)
+                    .help("Profilbild im Fonado-Kundenbereich ändern")
+            }
+        }
+    }
+
+    private var companySection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                if memberships.isEmpty && customer.accountLoaded && !customer.busy && customer.cloudMessage.isEmpty {
+                    Text("Noch keine Firma zugeordnet. Nimm die Einladung deiner Firma mit der E-Mail-Adresse dieses Kontos an.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(memberships) { membership in
+                    MacAccountRow {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(membership.name).font(.headline).textSelection(.enabled)
+                            Text(membership.number.map { "Nebenstelle \($0)" } ?? "Noch keine Nebenstelle zugewiesen")
+                                .foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    } action: {
+                        connection(for: membership)
+                    }
+                    Divider()
+                }
+                MacAccountRow {
+                    Link("Firma und Benutzer verwalten ↗", destination: URL(string: "https://app.fonado.ai/kunden/")!)
+                        .foregroundStyle(MacStyle.contactLink)
+                } action: {
+                    Button { Task { await customer.refresh() } } label: {
+                        Label("Status aktualisieren", systemImage: "arrow.clockwise")
+                    }
+                }
+            }.padding(10)
+        } label: {
+            Label(memberships.count > 1 ? "Firmen & Nebenstellen" : "Firma & Nebenstelle", systemImage: "building.2")
+                .font(.headline)
+        }
+    }
+
+    @ViewBuilder private func connection(for membership: CloudMembership) -> some View {
+        if customer.configuringTenantID == membership.id {
+            ProgressView("Nebenstelle wird eingerichtet …").controlSize(.small)
+        } else if customer.isCloudConfigured(membership, phone: phone) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(phone.registration == .registered ? "Verbunden" : phone.registration.label,
+                      systemImage: phone.registration == .registered ? "checkmark.circle.fill" : "phone")
+                    .foregroundStyle(phone.registration == .registered ? MacStyle.contactLink : .secondary)
+                    .fontWeight(.medium)
+                if phone.registration.canReconnect && !phone.connectionRestarting && phone.connectionFailure == nil {
+                    Button("Erneut verbinden") {
+                        Task {
+                            do {
+                                try await phone.prepareExplicitCloudReconnect()
+                                try phone.reregisterSavedAccount()
+                            } catch { phone.manager.show(error.localizedDescription) }
+                        }
+                    }.disabled(phone.busy)
+                }
+            }
+        } else if membership.trial.expired {
+            Text("Die Testzeit ist beendet.").foregroundStyle(.secondary)
+        } else if membership.number == nil || membership.trial.telephony_status != "internal_ready" {
+            Text("Deine Telefonie wird noch vorbereitet.").foregroundStyle(.secondary)
+        } else {
+            Button("Mit dieser Firma telefonieren") {
+                Task { await customer.applyCloud(membership, to: phone) }
+            }.disabled(phone.busy || phone.connectionRestarting)
+        }
+    }
+
+    private var availabilitySection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Für eingehende Anrufe muss dein Mac wach sein und Fonado laufen. Wenn du das Fenster schließt, bleibt Fonado in der Menüleiste aktiv.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                MacAccountRow {
+                    if customer.teamContext != nil {
+                        Button { navigation.profilesRequested = true } label: {
+                            Label("Anrufprofile & Rufteams", systemImage: "person.2")
+                        }.help("Lege im Anrufprofil fest, welche Geräte klingeln.")
+                    } else {
+                        Toggle("Nicht stören", isOn: $phone.doNotDisturb).toggleStyle(.checkbox)
+                    }
+                } action: {
+                    Button { navigation.destination = .diagnostics } label: {
+                        Label("Diagnose", systemImage: "waveform.path.ecg")
+                    }
+                }
+            }.padding(10)
+        } label: {
+            Label("Erreichbarkeit", systemImage: "phone").font(.headline)
+        }
+    }
+
+    private var accountActions: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                MacAccountRow {
+                    Text("Bei erfolgreicher Abmeldung wird nur dieser Mac aus deinem Geräteprofil entfernt.")
+                        .foregroundStyle(.secondary)
+                } action: {
+                    Button("Abmelden") { Task { await customer.signOut() } }
+                        .disabled(phone.busy)
+                }
+                Divider()
+                MacAccountRow {
+                    privacyLink
+                } action: {
+                    Button("Konto löschen …", role: .destructive) { deletionPresented = true }
+                        .buttonStyle(.borderless).foregroundStyle(.red).disabled(phone.busy)
+                }
+            }.padding(10)
+        } label: {
+            Label("Anmeldung & Datenschutz", systemImage: "lock").font(.headline)
+        }
+    }
+
+    private var privacyLink: some View {
+        Link("Datenschutzerklärung ↗", destination: URL(string: "https://fonado.ai/datenschutz/")!)
+            .foregroundStyle(MacStyle.contactLink)
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if customer.busy && customer.configuringTenantID == nil { ProgressView("Bitte warten …").controlSize(.small) }
+        if !customer.message.isEmpty { Text(customer.message).textSelection(.enabled) }
+        if !customer.cloudMessage.isEmpty && customer.cloudMessage != customer.message {
+            Text(customer.cloudMessage).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder private var deletionStatus: some View {
+        Text("Deine Kontolöschung").font(.largeTitle.bold())
+        if customer.accountDeletionPending || customer.signedIn { Text(customer.email).foregroundStyle(.secondary) }
+        if let receipt = customer.accountDeletionReceipt {
+            MacAccountDeletionReceiptView(receipt: receipt)
+            if !customer.accountDeletionPending {
+                Button("Bestätigung schließen") { customer.dismissAccountDeletionReceipt() }
+            }
+        }
+        if customer.accountDeletionPending {
+            GroupBox("Löschanfrage bestätigen") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(customer.accountDeletionReceipt == nil
+                         ? "Deine Anfrage wurde noch nicht eindeutig bestätigt. Prüfe den Eingang erneut. Dabei wird dieselbe Anfrage verwendet."
+                         : "Die Anfrage ist eingegangen. Die lokale Bereinigung muss noch abgeschlossen werden.")
+                    Button("Erneut versuchen") { Task { await customer.requestAccountDeletion(confirmation: "") } }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            }
+        }
+    }
+
+    private var signIn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Button("Mit Microsoft anmelden") { Task { await customer.signInWithMicrosoft() } }
+                .help("Für Microsoft-Firmenkonten, die im Fonado-Kundenportal verknüpft wurden")
+            Divider()
+            TextField("E-Mail-Adresse", text: $customer.email).textContentType(.emailAddress)
+            Picker("Anmelden mit", selection: $usePassword) {
+                Text("Passwort").tag(true)
+                Text("E-Mail-Code").tag(false)
+            }.pickerStyle(.segmented)
+            if usePassword {
+                SecureField("Passwort", text: $customer.password)
+                    .onSubmit { login() }
+                Button("Anmelden", action: login)
+                    .buttonStyle(MacPrimaryButtonStyle())
+                    .disabled(customer.email.isEmpty || customer.password.isEmpty)
+            } else if customer.challenge.isEmpty {
+                Button("Anmeldecode senden") { Task { await customer.sendCode() } }
+                    .disabled(customer.email.isEmpty)
+            } else {
+                TextField("Sechsstelliger Code", text: $customer.code)
+                    .onSubmit { Task { await customer.verify() } }
+                Button("Code bestätigen") { Task { await customer.verify() } }
+                    .buttonStyle(MacPrimaryButtonStyle()).disabled(customer.code.count != 6)
+                Button("Neuen Code senden") { Task { await customer.sendCode() } }
+            }
+        }.textFieldStyle(.roundedBorder).controlSize(.large).frame(maxWidth: 380)
+    }
+
     private func login() { Task { await customer.signInWithPassword() } }
+
+    private var deviceSetup: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 14) {
+                if !customer.rememberedDevice || !customer.challenge.isEmpty {
+                    Text("Diesen Mac merken").font(.title2.bold())
+                    Text("Bestätige diesen Mac einmal mit dem E-Mail-Code. Danach bleibt Fonado hier automatisch angemeldet.")
+                    if customer.challenge.isEmpty {
+                        Button("E-Mail-Code senden") { Task { await customer.sendCode() } }
+                    } else {
+                        TextField("Sechsstelliger Code", text: $customer.code).textContentType(.oneTimeCode)
+                        Button("Mac bestätigen") { Task { await customer.verify() } }
+                            .buttonStyle(MacPrimaryButtonStyle()).disabled(customer.code.count != 6)
+                    }
+                } else if customer.needsPasswordSetup {
+                    Text("Dein Kennwort festlegen").font(.title2.bold())
+                    Text("Mindestens 15 Zeichen. Verwende eine längere Wortfolge oder einen Passwortmanager.")
+                    SecureField("Neues Kennwort", text: $customer.password).textContentType(.newPassword)
+                    SecureField("Kennwort wiederholen", text: $customer.passwordConfirmation).textContentType(.newPassword)
+                        .onSubmit { Task { await customer.setOwnPassword() } }
+                    Button("Kennwort speichern") { Task { await customer.setOwnPassword() } }
+                        .buttonStyle(MacPrimaryButtonStyle())
+                        .disabled(customer.password.count < 15 || customer.password != customer.passwordConfirmation)
+                    Button("E-Mail erneut bestätigen") { Task { await customer.sendCode() } }
+                }
+            }.textFieldStyle(.roundedBorder).frame(maxWidth: 400, alignment: .leading).padding(8)
+        }
+    }
+}
+
+/// Keep long company names and actions readable with the audio inspector open or at high zoom.
+private struct MacAccountRow<Content: View, Action: View>: View {
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let action: () -> Action
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                content().fixedSize()
+                Spacer(minLength: 0)
+                action().fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+                action()
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
 
 private struct MacAccountDeletionReceiptView: View {

@@ -37,7 +37,7 @@ fixture=r'''
         reply["device"] = deviceResult
         return reply
     }
-''' + fragment('    private func perform(', '    func sendCode(') + fragment('    func signOut() async {', '\n    }') + r'''
+''' + fragment('    private func perform(', '    private func performEmailLogin(') + fragment('    func signOut() async {', '\n    }') + r'''
     }
     static func check() async {
         let c = LogoutFixture()

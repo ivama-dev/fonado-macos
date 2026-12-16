@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 CHECK_BUILD_DIR="${FONADO_CHECK_BUILD_DIR:-build/checks}"
 mkdir -p "$CHECK_BUILD_DIR/module-cache"
 swiftc -parse-as-library -module-cache-path "$CHECK_BUILD_DIR/module-cache" \
+  Shared/SIPAccount.swift Shared/MicrosoftSignIn.swift Checks/MicrosoftSignInChecks.swift -o "$CHECK_BUILD_DIR/MicrosoftSignInChecks"
+"$CHECK_BUILD_DIR/MicrosoftSignInChecks"
+swiftc -parse-as-library -module-cache-path "$CHECK_BUILD_DIR/module-cache" \
   Shared/CallSession.swift Shared/SIPAccount.swift Shared/SIPCore.swift Shared/Diagnostics.swift \
   Shared/SIPConnectionCoordinator.swift Checks/SIPConnectionChecks.swift -o "$CHECK_BUILD_DIR/SIPConnectionChecks"
 "$CHECK_BUILD_DIR/SIPConnectionChecks"
@@ -72,3 +75,4 @@ swiftc -parse-as-library -module-cache-path "$CHECK_BUILD_DIR/module-cache" \
 "$CHECK_BUILD_DIR/FavoriteGroupChecks"
 python3 Checks/favorite-sync-checks.py
 python3 Checks/account-deletion-checks.py
+python3 Checks/microsoft-login-checks.py

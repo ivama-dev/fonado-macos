@@ -1,5 +1,16 @@
 import SwiftUI
 
+enum MacAppVersion {
+    static let current: String? = {
+        let bundle = Bundle.main
+        guard let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.isEmpty else { return nil }
+        guard let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else { return version }
+        return "\(version) (\(build))"
+    }()
+}
+
 /// Native Mac presentation of the same sanitized diagnostics and engine coordinator.
 /// Opening this view never starts a microphone test or changes the call's audio route.
 struct MacDiagnosticsView: View {
@@ -38,10 +49,8 @@ struct MacDiagnosticsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 GroupBox("App") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent("Version", value: appVersion)
-                        Text("Lokaler macOS-Entwicklungsbuild für Apple Silicon.").font(.caption).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    LabeledContent("Version", value: MacAppVersion.current ?? "–")
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
                 GroupBox { SIPConnectionStatusView().frame(maxWidth: .infinity, alignment: .leading).padding(8) }
                 GroupBox("Verbindung") {
@@ -87,11 +96,6 @@ struct MacDiagnosticsView: View {
             }.textSelection(.enabled).padding(12).frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-    private var appVersion: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–"
-        return "\(version) (\(build))"
     }
     private var callStatus: String {
         if phone.manager.transferPending { return "Vermittlung läuft" }

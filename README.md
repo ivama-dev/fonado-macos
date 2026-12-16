@@ -2,6 +2,20 @@
 
 Native SwiftUI/AppKit-App ab macOS 14, Bundle-ID `ai.fonado.macos`, Scheme **FonadoMac**. Kein Catalyst. Dieses Repository enthält die Mac-App samt benötigten gemeinsamen Apple-Dateien, Assets, isolierten Prüfungen und Hersteller-Lizenzen. Ein zweiter iOS-Checkout ist zum Bauen nicht erforderlich.
 
+## Version 0.2.4 (62)
+
+Unter **Team → Endgeräte** stehen bei jedem eigenständigen Telefon die interne Durchwahl und der technische Status. Wenn die letzte Rückmeldung älter als 20 Sekunden ist, erscheint „Status unbekannt“. Im Konto siehst du die aktive Firma, deine Nebenstelle, den Verbindungsstatus und die installierte Version. Die Anmeldung über Microsoft 365 bleibt für freigeschaltete Firmen verfügbar.
+
+Für den Mac App Store erstellt `bash macos/build-app-store.sh` ein Universalarchiv für Apple Silicon und Intel mit der gemeinsamen Apple-Kennung `ai.fonado.ios`. Dafür müssen die Signierungsprofile und der in `Package.resolved` festgelegte Paketstand lokal verfügbar sein. Der Export mit `macos/AppStore-ExportOptions.plist` ist ein eigener Schritt.
+
+## Version 0.2.2 (61)
+
+Du kannst dich mit deinem Microsoft 365-Firmenkonto anmelden, wenn deine Firma diese Option freigeschaltet hat. Melde dich dafür zuerst im [Fonado-Kundenportal](https://konto.fonado.ai/kunden/) an. Öffne rechts oben das Kontomenü und wähle unter **Microsoft 365** den Eintrag **Mein Firmenkonto verknüpfen**. Bestätige die Verknüpfung und wähle anschließend in der App **Mit Microsoft anmelden**.
+
+Verlangt deine Firma die Microsoft-Anmeldung, öffnet die App nach einem Anmeldeversuch per E-Mail einmal das Microsoft-Fenster. Nach einem Abbruch kannst du den Vorgang selbst erneut starten. Eine unterbrochene Internetverbindung meldet dich nicht ab.
+
+## Version 0.2.1 (60)
+
 [Neuerungen, Quellcode und Build der Version 0.2.1 (60)](Quellcode-0.2.1-60.md)
 
 ## Bauen und prüfen

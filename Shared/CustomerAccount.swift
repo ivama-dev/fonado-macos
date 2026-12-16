@@ -13,6 +13,7 @@ private struct CustomerSummary: Decodable {
     let revision: Int
     let password_configured: Bool?
     let password_managed: Bool?
+    let auth_method: String?
 }
 
 /// Stored only in the device's Keychain, never UserDefaults or an iCloud keychain.
@@ -210,7 +211,10 @@ final class CustomerAccount: ObservableObject {
     @Published private(set) var passwordManaged = false
     @Published private(set) var accountLoaded = false
     @Published private(set) var rememberedDevice = false
-    var needsPasswordSetup: Bool { signedIn && accountLoaded && !passwordConfigured && !passwordManaged }
+    private var signedInWithMicrosoft = false
+    var needsPasswordSetup: Bool {
+        signedIn && accountLoaded && !signedInWithMicrosoft && !passwordConfigured && !passwordManaged
+    }
     @Published private(set) var busy = false
     @Published private(set) var message = ""
     @Published private(set) var signedIn = false
@@ -428,6 +432,18 @@ final class CustomerAccount: ObservableObject {
         if newLogin { beginLogin(checked.token) } else { token = checked.token }
         email = checked.email
     }
+    /// A rejected credential ends this login locally. Never retire a device on behalf
+    /// of the user or interrupt a separately configured SIP account.
+    private func expireLogin(_ reason: MicrosoftAccess? = nil) throws -> Never {
+        let linkedPhone = cloudSelection.map { selection in
+            selection["endpoint_id"] == phone?.account.username &&
+                (accountID.isEmpty || selection["account_id"] == accountID)
+        } ?? false
+        clearSession()
+        if linkedPhone { try? phone?.unregister() }
+        message = reason?.errorDescription ?? "Deine Anmeldung ist nicht mehr gültig. Bitte melde dich erneut an."
+        throw PhoneError.message(message)
+    }
     private func renewDevice() async throws {
         if let renewalTask { try await renewalTask.value; return }
         guard var saved = rememberedSession else { throw PhoneError.message("Bitte erneut anmelden.") }
@@ -442,11 +458,14 @@ final class CustomerAccount: ObservableObject {
             request.httpBody = try JSONEncoder().encode([
                 "device_id": saved.device_id, "refresh_token": saved.refresh_token,
                 "request_id": saved.pending_request_id!])
-            let (data, response) = try await self.session.data(for: request)
+            let (data, response) = try await self.session.data(for: request, delegate: NoSignInRedirects())
             guard self.loginGeneration == generation else { throw CancellationError() }
             guard let http = response as? HTTPURLResponse else { throw PhoneError.message("Keine Antwort vom Kontodienst.") }
             guard (200..<300).contains(http.statusCode) else {
-                if http.statusCode == 401 { self.clearSession(); try? self.phone?.unregister() }
+                if let reason = MicrosoftAccess.rejection(status: http.statusCode, data: data) {
+                    try self.expireLogin(reason)
+                }
+                if http.statusCode == 401 { try self.expireLogin() }
                 throw PhoneError.message((try? JSONDecoder().decode(Failure.self, from: data).error) ?? "Kontodienst vorübergehend nicht erreichbar.")
             }
             let result = try JSONDecoder().decode(RememberedCustomerSession.self, from: data)
@@ -477,21 +496,36 @@ final class CustomerAccount: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = bodyData
         }
-        let generation = loginGeneration
-        let (data, response) = try await session.data(for: request)
+        let generation = loginGeneration, sentToken = token
+        let (data, response) = try await session.data(for: request, delegate: NoSignInRedirects())
         // A delayed reply from an old login must neither overwrite nor sign out a new login.
         guard loginGeneration == generation else { throw CancellationError() }
         guard let http = response as? HTTPURLResponse else { throw PhoneError.message("Keine Antwort vom Kontodienst.") }
         guard (200..<300).contains(http.statusCode) else {
             let authenticated = cloud || !["verify", "device/verify", "password", "code"].contains(path)
-            if http.statusCode == 401 && authenticated {
+            let reason = MicrosoftAccess.rejection(status: http.statusCode, data: data)
+            if authenticated, http.statusCode == 401 || reason != nil {
+                guard signedIn, !sentToken.isEmpty else { throw CancellationError() }
+                if sentToken != token {
+                    // A concurrent refresh already rotated this token. Never revoke the
+                    // fresh login or repeat a rotation on a delayed rejection.
+                    guard retry else { throw CancellationError() }
+                    return try await requestData(path, bodyData: bodyData, cloud: cloud, retry: false)
+                }
+                if let reason {
+                    if path == "me" { try expireLogin(reason) }
+                    // A policy for one company does not invalidate other memberships.
+                    message = reason.localizedDescription
+                    throw reason
+                }
                 if retry && rememberedSession != nil {
                     try await renewDevice()
                     guard loginGeneration == generation else { throw CancellationError() }
                     return try await requestData(path, bodyData: bodyData, cloud: cloud, retry: false)
                 }
-                clearSession(); try? phone?.unregister()
+                try expireLogin()
             }
+            if let reason { throw reason }
             if cloud && path == "call-pull" {
                 if http.statusCode == 409 { throw CallPullError.unavailable }
                 throw CallPullError.invalidGrant
@@ -519,8 +553,22 @@ final class CustomerAccount: ObservableObject {
         catch is CancellationError { return }
         catch { message = error.localizedDescription }
     }
-    func sendCode() async {
+    private func performEmailLogin(_ work: () async throws -> Void) async {
         await perform {
+            let generation = loginGeneration
+            let explicitLogin = !signedIn && token.isEmpty && !accountDeletionPending && accountDeletionReceipt == nil
+            do {
+                try await work()
+            } catch MicrosoftAccess.required {
+                // In-session device confirmation and background refresh must never
+                // launch a browser. A second rejection propagates to the UI.
+                guard explicitLogin, generation == loginGeneration else { throw MicrosoftAccess.required }
+                try await completeMicrosoftLogin()
+            }
+        }
+    }
+    func sendCode() async {
+        await performEmailLogin {
             struct Result: Decodable { let challenge: String }
             let result: Result = try await request("code", body: ["email": email.trimmingCharacters(in: .whitespacesAndNewlines)])
             challenge = result.challenge; code = ""
@@ -528,7 +576,7 @@ final class CustomerAccount: ObservableObject {
         }
     }
     func verify() async {
-        await perform {
+        await performEmailLogin {
             #if os(macOS)
             let result: RememberedCustomerSession = try await request("device/verify", body: [
                 "challenge": challenge, "code": code, "device_id": deviceID,
@@ -552,8 +600,30 @@ final class CustomerAccount: ObservableObject {
             message = "Dein Kennwort ist hinterlegt. Dieser Rechner bleibt angemeldet."
         }
     }
+    func signInWithMicrosoft() async {
+        await perform { try await completeMicrosoftLogin() }
+    }
+    private func completeMicrosoftLogin() async throws {
+        guard !signedIn, token.isEmpty, !accountDeletionPending, accountDeletionReceipt == nil else { return }
+        let generation = loginGeneration
+        challenge = ""; code = ""; password = ""; passwordConfirmation = ""
+        do {
+            try Task.checkCancellation()
+            let attempt = MicrosoftSignIn(platform: .macos)
+            let callback = try await attempt.authorize()
+            guard loginGeneration == generation, !signedIn, !accountDeletionPending else { throw CancellationError() }
+            let result: RememberedCustomerSession = try await attempt.exchange(callback, using: session, deviceID: deviceID)
+            guard loginGeneration == generation, !signedIn, !accountDeletionPending else { throw CancellationError() }
+            try saveDevice(result, newLogin: true)
+        } catch is CancellationError {
+            guard generation == loginGeneration, !Task.isCancelled else { throw CancellationError() }
+            message = "Microsoft-Anmeldung abgebrochen. Du kannst dich erneut anmelden."
+            return
+        }
+        try await loadSummary()
+    }
     func signInWithPassword() async {
-        await perform {
+        await performEmailLogin {
             defer { password = "" }
             struct Result: Decodable { let token: String }
             let result: Result = try await request("password", body: [
@@ -569,6 +639,7 @@ final class CustomerAccount: ObservableObject {
         accountID = result.id; revision = result.revision
         passwordConfigured = result.password_configured == true
         passwordManaged = result.password_managed == true
+        signedInWithMicrosoft = result.auth_method == "entra"
         accountLoaded = true
         let legacyOwner = (UserDefaults.standard.dictionary(forKey: cloudSelectionKey) as? [String: String])?["account_id"]
         phone?.selectFavoriteOwner(accountID, importLegacy: legacyOwner == accountID)
@@ -1192,6 +1263,7 @@ final class CustomerAccount: ObservableObject {
         historyMemberships = nil
         loginGeneration = UUID(); renewalTask?.cancel(); renewalTask = nil
         rememberedSession = nil; rememberedDevice = false; accountLoaded = false
+        signedInWithMicrosoft = false
         passwordConfigured = false; passwordManaged = false; password = ""; passwordConfirmation = ""
         clearPresence()
         teamDirectory.setContext(nil)

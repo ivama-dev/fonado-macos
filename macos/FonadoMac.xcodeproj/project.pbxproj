@@ -279,7 +279,7 @@
 				<key>COMBINE_HIDPI_IMAGES</key>
 				<string>YES</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>60</string>
+				<string>62</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>T8KX8P7FUS</string>
 				<key>ENABLE_APP_SANDBOX</key>
@@ -298,7 +298,7 @@
 				<key>MACOSX_DEPLOYMENT_TARGET</key>
 				<string>14.0</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.2.1</string>
+				<string>0.2.4</string>
 				<key>ONLY_ACTIVE_ARCH</key>
 				<string>YES</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
@@ -462,6 +462,13 @@
 			<key>isa</key>
 			<string>PBXBuildFile</string>
 		</dict>
+		<key>C4E49FCB2DF594A929DC0C52</key>
+		<dict>
+			<key>fileRef</key>
+			<string>89019806E19133217606B5C4</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
 		<key>9673147E2834E483A18CD0F2</key>
 		<dict>
 			<key>fileRef</key>
@@ -583,6 +590,17 @@
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
+		<key>89019806E19133217606B5C4</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>../Shared/MicrosoftSignIn.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
 		<key>AB52CB08E0FDF02BF6C67C33</key>
 		<dict>
 			<key>buildSettings</key>
@@ -640,6 +658,7 @@
 				<string>D3D854B516D369C476A80401</string>
 				<string>DBB9AF09ED3761E984925738</string>
 				<string>AA0845E84C3D3E9E4CF78B6F</string>
+				<string>89019806E19133217606B5C4</string>
 				<string>27AD4E275CBF43AA2FFF89AB</string>
 				<string>BE52AC9FA826EFF75ED8964B</string>
 				<string>D626BAFC29F4ABA3EA7610B5</string>
@@ -756,6 +775,7 @@
 				<string>9673147E2834E483A18CD0F2</string>
 				<string>1B91BA6F68810BD01A3417A5</string>
 				<string>8FA9C87F1749AE15770C21B1</string>
+				<string>C4E49FCB2DF594A929DC0C52</string>
 				<string>70AF62A8B14531D4AAD030C0</string>
 				<string>19BBDDC9C38B9DA92EC89819</string>
 				<string>15367D5846A3A3F85574476E</string>
@@ -1005,7 +1025,7 @@
 				<key>COMBINE_HIDPI_IMAGES</key>
 				<string>YES</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>60</string>
+				<string>62</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>T8KX8P7FUS</string>
 				<key>ENABLE_APP_SANDBOX</key>
@@ -1024,7 +1044,7 @@
 				<key>MACOSX_DEPLOYMENT_TARGET</key>
 				<string>14.0</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.2.1</string>
+				<string>0.2.4</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>ai.fonado.macos</string>
 				<key>PRODUCT_NAME</key>

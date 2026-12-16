@@ -1,10 +1,11 @@
 #!/bin/bash
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 
 # The universal App Store record shares ai.fonado.ios across Apple platforms.
 # Ordinary local Mac builds continue to use ai.fonado.macos.
-STORE_BUILD_NUMBER="${FONADO_STORE_BUILD_NUMBER:-60}"
+STORE_BUILD_NUMBER="${FONADO_STORE_BUILD_NUMBER:-62}"
 STORE_OUTPUT_DIR="${FONADO_STORE_OUTPUT_DIR:-/private/tmp/FonadoMacAppStore}"
 STORE_PACKAGE_DIR="${FONADO_STORE_PACKAGE_DIR:-$PWD/build/MacSourcePackages}"
 mkdir -p "$STORE_OUTPUT_DIR"
@@ -13,7 +14,7 @@ xcodebuild -project macos/FonadoMac.xcodeproj -scheme FonadoMac \
   -configuration Release -destination 'generic/platform=macOS' \
   -derivedDataPath "$STORE_OUTPUT_DIR/DerivedData" \
   -clonedSourcePackagesDirPath "$STORE_PACKAGE_DIR" \
-  -disableAutomaticPackageResolution -allowProvisioningUpdates \
+  -disableAutomaticPackageResolution -skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile -jobs 2 \
   -archivePath "$STORE_OUTPUT_DIR/Fonado.xcarchive" \
   PRODUCT_BUNDLE_IDENTIFIER=ai.fonado.ios \
   CURRENT_PROJECT_VERSION="$STORE_BUILD_NUMBER" \
